@@ -4,7 +4,7 @@ Run a Playwright E2E suite in parallel shards, where every shard has its **own t
 stack, its own app build and its own ports**. Shards never share a database, so tests that write data
 can run side by side, and the result is checked before it is called green.
 
-> Status: early development (`0.1.0-dev`). Not published to npm yet.
+> Status: early development (`0.1.0`).
 
 ```
 $ npx shardstack run

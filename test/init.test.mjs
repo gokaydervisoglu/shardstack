@@ -18,6 +18,8 @@ test('next.config exports are wrapped, ESM and CommonJS', () => {
 test('env names map to the right placeholders', () => {
   assert.equal(placeholderFor('NEXT_PUBLIC_SUPABASE_URL'), '{supabase.url}');
   assert.equal(placeholderFor('NEXT_PUBLIC_SUPABASE_ANON_KEY'), '{supabase.anonKey}');
+  assert.equal(placeholderFor('NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY'), '{supabase.publishableKey}');
+  assert.equal(placeholderFor('NEXT_PUBLIC_SUPABASE_PUB_KEY'), '{supabase.publishableKey}');
   assert.equal(placeholderFor('SUPABASE_SERVICE_ROLE_KEY'), '{supabase.serviceRoleKey}');
   assert.equal(placeholderFor('NEXT_PUBLIC_SITE_URL'), '{app.url}');
   assert.equal(placeholderFor('DATABASE_URL'), '{supabase.dbUrl}');

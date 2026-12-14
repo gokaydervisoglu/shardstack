@@ -1,10 +1,13 @@
 {
   "name": "shardstack",
-  "version": "0.1.0-dev",
+  "version": "0.1.0",
   "description": "Run Playwright E2E tests in parallel, each shard against its own throwaway Supabase stack, app build and ports.",
   "type": "module",
   "license": "MIT",
-  "private": true,
+  "author": "gokaydervisoglu",
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "shardstack": "./bin/shardstack.mjs"
   },
@@ -31,7 +34,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.18"
+    "node": ">=22.18.0"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"
@@ -56,5 +59,9 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/gokaydervisoglu/shardstack.git"
+  },
+  "homepage": "https://github.com/gokaydervisoglu/shardstack#readme",
+  "bugs": {
+    "url": "https://github.com/gokaydervisoglu/shardstack/issues"
   }
 }

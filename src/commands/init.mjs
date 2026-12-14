@@ -57,7 +57,7 @@ export function placeholderFor(name) {
   if (!/SUPABASE|SITE_URL|APP_URL|BASE_URL|DATABASE_URL|POSTGRES_URL/.test(name)) return null;
   if (/SERVICE_ROLE/.test(name)) return '{supabase.serviceRoleKey}';
   if (/SECRET_KEY/.test(name) && /SUPABASE/.test(name)) return '{supabase.secretKey}';
-  if (/PUBLISHABLE/.test(name)) return '{supabase.publishableKey}';
+  if (/PUBLISHABLE|PUB_KEY/.test(name)) return '{supabase.publishableKey}';
   if (/ANON/.test(name)) return '{supabase.anonKey}';
   if (/JWT_SECRET/.test(name)) return '{supabase.jwtSecret}';
   if (/DB_URL|DATABASE_URL|POSTGRES_URL/.test(name)) return '{supabase.dbUrl}';
