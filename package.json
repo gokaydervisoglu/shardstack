@@ -9,7 +9,7 @@
     "access": "public"
   },
   "bin": {
-    "shardstack": "./bin/shardstack.mjs"
+    "shardstack": "bin/shardstack.mjs"
   },
   "exports": {
     ".": {
