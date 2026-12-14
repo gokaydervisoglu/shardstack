@@ -27,7 +27,7 @@ export function findUp(root, names, depth = 3) {
 
 /** Where things are in the repository. */
 export function detect(root) {
-  const supabaseToml = findUp(root, ['config.toml'], 3).find((f) => path.basename(path.dirname(f)) === 'supabase');
+  const supabaseToml = findUp(root, ['config.toml', 'config.jsonc', 'config.json'], 3).find((f) => path.basename(path.dirname(f)) === 'supabase');
   const nextConfig = findUp(root, NEXT_CONFIGS, 3)[0] ?? null;
   const pwConfig = findUp(root, PW_CONFIGS, 3)[0] ?? null;
   const appDir = nextConfig ? path.dirname(nextConfig) : pwConfig ? path.dirname(pwConfig) : root;
@@ -119,7 +119,7 @@ export function wrapNextConfig(source, file) {
 export async function initCommand({ root, yes = false, dryRun = false, force = false, nextWrap = true }) {
   const found = detect(root);
   const problems = [];
-  if (!found.supabaseDir) problems.push('no supabase/config.toml found (run "supabase init" first)');
+  if (!found.supabaseDir) problems.push('no Supabase project found (supabase/config.toml or config.jsonc; run "supabase init" first)');
   if (!found.pwConfig) problems.push('no playwright.config found (run "npm init playwright" first)');
   if (problems.length) { for (const p of problems) say(yellow(`! ${p}`)); return 1; }
   const framework = found.nextConfig ? 'next' : 'custom';

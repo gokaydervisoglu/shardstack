@@ -7,6 +7,7 @@ import { envProblems, dryPlaceholders, fillEnv } from './env.mjs';
 import { autoShardCount } from './plan.mjs';
 import { availableMemoryGiB, cpuTemperatureC, cpuThreads, freeDiskGiB, freeWatchInstances, platform } from './platform.mjs';
 import { run } from './proc.mjs';
+import { supabaseConfigFile } from './supabase.mjs';
 
 export const MIN_NODE = '22.18.0';
 /** Oldest Supabase CLI known to take `start --network-id` and `status -o env`. */
@@ -52,8 +53,11 @@ export async function checkSupabaseCli(env, cwd) {
 export function checkFiles(config) {
   const out = [];
   const rel = (p) => path.relative(config.root, p) || '.';
-  const toml = path.join(config.paths.supabase, 'config.toml');
-  out.push(existsSync(toml) ? pass('Supabase project', rel(toml)) : fail('Supabase project', `${rel(toml)} not found`, 'set supabase.dir in the shardstack config, or run "supabase init"'));
+  try {
+    const file = supabaseConfigFile(config.paths.supabase);
+    out.push(file ? pass('Supabase project', rel(file))
+      : fail('Supabase project', `no config.toml or config.jsonc in ${rel(config.paths.supabase)}`, 'set supabase.dir in the shardstack config, or run "supabase init"'));
+  } catch (error) { out.push(fail('Supabase project', error.message)); }
   out.push(existsSync(config.paths.playwrightConfig) ? pass('Playwright config', rel(config.paths.playwrightConfig))
     : fail('Playwright config', `${rel(config.paths.playwrightConfig)} not found`, 'set playwright.config in the shardstack config'));
   const shard = config.paths.playwrightShardConfig;

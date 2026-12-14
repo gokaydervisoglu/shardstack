@@ -94,7 +94,7 @@ export default defineConfig({
 | `app.build` | `next build` | |
 | `app.start` | `next start --hostname 127.0.0.1 --port {port}` | must contain `{port}` |
 | `app.readyPath` | `/` | answers below 500 once the app is up |
-| `supabase.dir` | `supabase` | holds `config.toml`, migrations and seed |
+| `supabase.dir` | `supabase` | holds `config.toml` or `config.jsonc` (CLI 3), migrations and seed |
 | `supabase.exclude` | studio, imgproxy, edge-runtime, logflare, vector, realtime | services shards don't start |
 | `seed` | `null` | command run once per shard after its database is up |
 | `ports` | app 3100, supabase 24000, step 10 | shard k: app `3100+k`, Supabase block `24000+10k` |

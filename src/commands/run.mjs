@@ -236,7 +236,12 @@ function printVerdict(summary, runDir, root) {
   const rel = (p) => path.relative(root, p);
   const aborted = summary.problems.find((p) => p.code === 'RUN_ABORTED');
   // After a stop, every unfinished test is "not run"; the stop is the one thing to report.
-  const problems = aborted ? [aborted, ...summary.problems.filter((p) => p.code === 'SHARD_SETUP_FAILED' && p.detail !== 'stopped with the run')] : summary.problems;
+  // After a shard fails to come up, its tests are "not run"; the failure is the thing to report.
+  const setupFailed = summary.problems.some((p) => p.code === 'SHARD_SETUP_FAILED');
+  const notRun = summary.problems.filter((p) => p.code === 'TEST_NOT_RUN').length;
+  const problems = aborted ? [aborted, ...summary.problems.filter((p) => p.code === 'SHARD_SETUP_FAILED' && p.detail !== 'stopped with the run')]
+    : setupFailed ? [...summary.problems.filter((p) => p.code !== 'TEST_NOT_RUN'), ...(notRun ? [{ code: 'TEST_NOT_RUN', detail: `${notRun} planned tests did not run because their shard did not come up` }] : [])]
+    : summary.problems;
   const list = (items, show) => {
     for (const item of items.slice(0, LIST_LIMIT)) show(item);
     if (items.length > LIST_LIMIT) say(dim(`  … and ${items.length - LIST_LIMIT} more (see summary.json)`));

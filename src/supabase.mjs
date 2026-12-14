@@ -1,8 +1,8 @@
 // One throwaway Supabase stack per shard. Each shard gets a CLI workdir under the run directory with a
-// copy of supabase/config.toml rewritten to the shard's project id, ports and app address; everything
-// else (migrations, seed, templates, functions) is linked from the repository, so the stack runs the
-// repository's real schema.
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+// copy of the project's config (config.toml, or config.jsonc / config.json from CLI 3 on) rewritten to
+// the shard's project id, ports and app address; everything else (migrations, seed, templates,
+// functions) is linked from the repository, so the stack runs the repository's real schema.
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { linkOrCopy } from './platform.mjs';
@@ -13,18 +13,29 @@ const PROJECT_LABEL = 'com.supabase.cli.project';
 const NETWORK_LABEL = 'dev.shardstack.root';
 const BINDING_OPTION = 'com.docker.network.bridge.host_binding_ipv4';
 /** Entries of the repository's supabase/ directory that are local state, never shared with a shard. */
-const NOT_LINKED = new Set(['config.toml', '.temp', '.branches', '.gitignore']);
+const NOT_LINKED = new Set(['config.toml', 'config.jsonc', 'config.json', '.temp', '.branches', '.gitignore']);
+export const CONFIG_NAMES = ['config.toml', 'config.jsonc', 'config.json'];
 
-/** section → key → shard port name */
+/** The Supabase config file of `supabaseDir`, or null. Two of them at once is an error: the CLI would read one, and it is unclear which. */
+export function supabaseConfigFile(supabaseDir) {
+  const found = CONFIG_NAMES.map((name) => path.join(supabaseDir, name)).filter((file) => existsSync(file));
+  if (found.length > 1) throw new Error(`${supabaseDir} has more than one Supabase config (${found.map((f) => path.basename(f)).join(', ')}); keep one`);
+  return found[0] ?? null;
+}
+
+/** section → key → shard port name. The mail server is `inbucket` up to CLI 2 and `local_smtp` from CLI 3. */
 const PORT_KEYS = {
   api: { port: 'api' },
   db: { port: 'db', shadow_port: 'shadow' },
   'db.pooler': { port: 'pooler' },
   studio: { port: 'studio' },
   inbucket: { port: 'inbucket', smtp_port: 'smtp', pop3_port: 'pop3' },
+  local_smtp: { port: 'inbucket', smtp_port: 'smtp', pop3_port: 'pop3' },
   analytics: { port: 'analytics' },
   edge_runtime: { inspector_port: 'inspector' },
 };
+/** Keys added to a section that leaves them out, so a shard never falls back to the CLI's default port. */
+const REQUIRED_KEYS = { api: ['port'], db: ['port', 'shadow_port'], 'db.pooler': ['port'], studio: ['port'], inbucket: ['port'], local_smtp: ['port'], analytics: ['port'], edge_runtime: ['inspector_port'] };
 
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/;
 
@@ -40,13 +51,16 @@ export function shardConfigToml(toml, shard, appUrl) {
   const out = [];
   let section = '';
   let sawProjectId = false;
+  const seen = new Map(); // section → keys present
+  const headerAt = new Map(); // section → index in `out` of its header
   for (let i = 0; i < lines.length; i++) {
     let line = lines[i];
     const header = /^\s*\[([^\]]+)\]\s*(#.*)?$/.exec(line);
-    if (header) { section = header[1].trim(); out.push(line); continue; }
+    if (header) { section = header[1].trim(); headerAt.set(section, out.length); seen.set(section, new Set()); out.push(line); continue; }
     const kv = /^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.*)$/.exec(line);
     if (!kv) { out.push(line); continue; }
     const [, indent, key, eq] = kv;
+    seen.get(section)?.add(key);
     let value = kv[4];
     // Multi-line arrays: gather the value up to its closing bracket.
     if (value.trimStart().startsWith('[') && !balanced(value)) {
@@ -66,8 +80,62 @@ export function shardConfigToml(toml, shard, appUrl) {
     }
     out.push(line);
   }
+  // Insert missing port keys right after their section header (later sections first, so indexes hold).
+  const inserts = [...headerAt.entries()].filter(([name]) => REQUIRED_KEYS[name]).sort((a, b) => b[1] - a[1]);
+  for (const [name, at] of inserts) {
+    const missing = REQUIRED_KEYS[name].filter((key) => !seen.get(name).has(key));
+    out.splice(at + 1, 0, ...missing.map((key) => `${key} = ${shard.supabase[PORT_KEYS[name][key]]}`));
+  }
   if (!sawProjectId) out.unshift(`project_id = "${shard.projectId}"`);
   return out.join('\n');
+}
+
+/**
+ * The same rewrite for config.jsonc / config.json (CLI 3). Comments are dropped: the shard's copy is
+ * thrown away after the run.
+ */
+export function shardConfigJson(text, shard, appUrl) {
+  const config = JSON.parse(stripJsonComments(text));
+  config.project_id = shard.projectId;
+  for (const [name, keys] of Object.entries(PORT_KEYS)) {
+    const [top, sub] = name.split('.');
+    const target = sub ? config[top]?.[sub] : config[top];
+    if (!target || typeof target !== 'object') continue;
+    for (const [key, port] of Object.entries(keys)) {
+      if (key in target || REQUIRED_KEYS[name]?.includes(key)) target[key] = shard.supabase[port];
+    }
+  }
+  if (config.auth && typeof config.auth === 'object') {
+    config.auth.site_url = appUrl;
+    config.auth.additional_redirect_urls = redirectUrls(Array.isArray(config.auth.additional_redirect_urls) ? config.auth.additional_redirect_urls : [], appUrl);
+  }
+  return `${JSON.stringify(config, null, 2)}\n`;
+}
+
+/** JSON with comments and trailing commas → JSON. Strings are left alone. */
+export function stripJsonComments(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (ch === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      out += '\n';
+    } else if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end === -1 ? text.length : end + 1;
+    } else out += ch;
+  }
+  return out.replace(/,(\s*[}\]])/g, '$1');
+}
+
+/** Rewrites whichever config format the project uses. */
+export function shardConfigText(file, text, shard, appUrl) {
+  return file.endsWith('.toml') ? shardConfigToml(text, shard, appUrl) : shardConfigJson(text, shard, appUrl);
 }
 
 /** Local redirect URLs move onto the shard's app (path kept); others stay; the app's own origin is always allowed. */
@@ -106,7 +174,9 @@ export function createWorkdir(shard, { supabaseDir, workdir, appUrl }) {
   const dir = path.join(workdir, 'supabase');
   rmSync(workdir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  writeFileSync(path.join(dir, 'config.toml'), shardConfigToml(readFileSync(path.join(supabaseDir, 'config.toml'), 'utf8'), shard, appUrl));
+  const source = supabaseConfigFile(supabaseDir);
+  if (!source) throw new Error(`no Supabase config (${CONFIG_NAMES.join(', ')}) in ${supabaseDir}`);
+  writeFileSync(path.join(dir, path.basename(source)), shardConfigText(source, readFileSync(source, 'utf8'), shard, appUrl));
   for (const entry of readdirSync(supabaseDir)) {
     if (!NOT_LINKED.has(entry)) linkOrCopy(path.join(supabaseDir, entry), path.join(dir, entry));
   }
@@ -129,7 +199,7 @@ export async function startStack(shard, { root, workdir, exclude, isolateNetwork
   }
   if (exclude.length) args.push('--exclude', exclude.join(','));
   const r = await run('supabase', args, { cwd: workdir, env });
-  if (r.code !== 0) throw new Error(`supabase start failed for shard ${shard.index} (exit ${r.code}):\n${tail(r.err || r.out)}`);
+  if (r.code !== 0) throw new Error(`supabase start failed: ${tail(r.err || r.out) || `exit ${r.code}`}`);
 }
 
 const networkOf = (shard) => `${shard.projectId}_net`;
@@ -164,9 +234,10 @@ export function parseStatusEnv(text) {
 
 /** Stops a shard stack and removes whatever it left: containers, volumes and its network. */
 export async function removeStack(shard, { workdir, env }) {
+  // `supabase stop` is the polite way; the label-based removal below is what makes sure, so a failed
+  // stop (a stack that never came up, a config the CLI rejects) is not a problem by itself.
   const problems = [];
-  const r = await run('supabase', ['stop', '--workdir', workdir, '--no-backup'], { cwd: workdir, env });
-  if (r.code !== 0) problems.push(`supabase stop: ${tail(r.err, 3)}`);
+  await run('supabase', ['stop', '--workdir', workdir, '--no-backup'], { cwd: workdir, env });
   try {
     const ids = docker(['ps', '-aq', '--filter', `label=${PROJECT_LABEL}=${shard.projectId}`]).split(/\s+/).filter(Boolean);
     if (ids.length) docker(['rm', '-f', ...ids]);

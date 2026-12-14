@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseStatusEnv, redirectUrls, shardConfigToml } from '../src/supabase.mjs';
+import { parseStatusEnv, redirectUrls, shardConfigJson, shardConfigToml, stripJsonComments } from '../src/supabase.mjs';
 import { layoutShards } from '../src/plan.mjs';
 
 const TOML = `project_id = "myapp"
@@ -57,4 +57,37 @@ test('status env output is parsed', () => {
   const v = parseStatusEnv('API_URL="http://127.0.0.1:24011"\nANON_KEY="eyJ"\nSERVICE_ROLE_KEY="srk"\n');
   assert.equal(v.API_URL, 'http://127.0.0.1:24011');
   assert.equal(v.ANON_KEY, 'eyJ');
+});
+
+test('CLI 3 local_smtp section is rewritten and missing ports are added', () => {
+  const [shard] = layoutShards(1, 'abcd1234', { app: 3100, supabase: 24000, step: 10 });
+  const out = shardConfigToml('project_id = "x"\n\n[api]\nenabled = true\n\n[db]\nport = 54322\n\n[local_smtp]\nport = 54324\n', shard, 'http://127.0.0.1:3101');
+  assert.match(out, /\[api\]\nport = 24011\nenabled = true/);
+  assert.match(out, /\[db\]\nshadow_port = 24013\nport = 24012/);
+  assert.match(out, /\[local_smtp\]\nport = 24016/);
+});
+
+test('config.jsonc is rewritten with comments, trailing commas and slashes in strings', () => {
+  const [shard] = layoutShards(1, 'abcd1234', { app: 3100, supabase: 24000, step: 10 });
+  const jsonc = `{
+  // comment
+  "project_id": "app",
+  "api": { "port": 54321, "schemas": ["public"], },
+  /* block */
+  "db": { "port": 54322, "pooler": { "enabled": false, "port": 54329 } },
+  "studio": { "enabled": true },
+  "local_smtp": { "port": 54324 },
+  "auth": { "site_url": "http://127.0.0.1:3000", "additional_redirect_urls": ["https://example.com/a//b"] },
+}`;
+  const out = JSON.parse(shardConfigJson(jsonc, shard, 'http://127.0.0.1:3101'));
+  assert.equal(out.project_id, 'ss_abcd1234_1');
+  assert.equal(out.api.port, 24011);
+  assert.equal(out.db.port, 24012);
+  assert.equal(out.db.shadow_port, 24013);
+  assert.equal(out.db.pooler.port, 24014);
+  assert.equal(out.studio.port, 24015);
+  assert.equal(out.local_smtp.port, 24016);
+  assert.equal(out.auth.site_url, 'http://127.0.0.1:3101');
+  assert.deepEqual(out.auth.additional_redirect_urls, ['https://example.com/a//b', 'http://127.0.0.1:3101/**']);
+  assert.equal(stripJsonComments('{"a": "x // y"}'), '{"a": "x // y"}');
 });
