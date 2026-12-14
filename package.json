@@ -1,0 +1,60 @@
+{
+  "name": "shardstack",
+  "version": "0.1.0-dev",
+  "description": "Run Playwright E2E tests in parallel, each shard against its own throwaway Supabase stack, app build and ports.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "bin": {
+    "shardstack": "./bin/shardstack.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.mjs"
+    },
+    "./next": {
+      "types": "./types/next.d.ts",
+      "default": "./src/next.mjs"
+    },
+    "./playwright": {
+      "types": "./types/playwright.d.ts",
+      "default": "./src/playwright.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "src",
+    "types",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.45"
+  },
+  "peerDependenciesMeta": {
+    "@playwright/test": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "playwright",
+    "e2e",
+    "supabase",
+    "parallel",
+    "sharding",
+    "nextjs",
+    "testing"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gokaydervisoglu/shardstack.git"
+  }
+}

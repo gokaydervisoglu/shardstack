@@ -1,0 +1,70 @@
+#!/usr/bin/env node
+// shardstack command line.
+import { parseArgs } from 'node:util';
+import { ConfigError } from '../src/config.mjs';
+import { LockedError } from '../src/state.mjs';
+
+const HELP = `shardstack: run Playwright E2E tests in parallel, each shard on its own Supabase stack and app build.
+
+Usage: shardstack <command> [options]
+
+Commands:
+  run       run the suite in shards (default)
+  doctor    check the machine and the repository
+  clean     remove what stopped runs left behind
+  init      set up this repository
+
+Options for run:
+  --shards <n>      number of shards (default: as many as the machine carries)
+  --files <a,b>     only these spec files (name, file name or path)
+  --dry-run         list the suite and show the plan; start nothing
+
+Options for init:
+  --yes             apply changes to existing files without asking
+  --dry-run         show the changes only
+  --force           rewrite shardstack.config and the shard config if they exist
+  --no-next-wrap    leave next.config alone
+
+  --cwd <dir>       repository root (default: current folder)
+  -h, --help        this help
+  -v, --version     version
+
+Exit codes: 0 green, 1 test failures (or a problem doctor/init found), 2 the run could not be trusted.`;
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      shards: { type: 'string' }, files: { type: 'string' }, 'dry-run': { type: 'boolean' }, yes: { type: 'boolean', short: 'y' },
+      force: { type: 'boolean' }, 'no-next-wrap': { type: 'boolean' }, cwd: { type: 'string' },
+      help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+    },
+  });
+  if (values.help) { console.log(HELP); return 0; }
+  if (values.version) {
+    const { readFileSync } = await import('node:fs');
+    console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+    return 0;
+  }
+  const root = values.cwd ? (await import('node:path')).resolve(values.cwd) : process.cwd();
+  const command = positionals[0] ?? 'run';
+  switch (command) {
+    case 'run': {
+      const shards = values.shards === undefined ? undefined : Number(values.shards);
+      if (shards !== undefined && (!Number.isInteger(shards) || shards < 1 || shards > 32)) throw new ConfigError('--shards must be a whole number from 1 to 32');
+      const files = values.files?.split(',').map((f) => f.trim()).filter(Boolean);
+      const { runCommand } = await import('../src/commands/run.mjs');
+      return runCommand({ root, shards, files, dryRun: values['dry-run'] });
+    }
+    case 'doctor': return (await import('../src/commands/doctor.mjs')).doctorCommand({ root });
+    case 'clean': return (await import('../src/commands/clean.mjs')).cleanCommand({ root });
+    case 'init': return (await import('../src/commands/init.mjs')).initCommand({ root, yes: values.yes, dryRun: values['dry-run'], force: values.force, nextWrap: !values['no-next-wrap'] });
+    default: console.error(`unknown command "${command}"\n\n${HELP}`); return 2;
+  }
+}
+
+main().then((code) => { process.exitCode = code ?? 0; }, (error) => {
+  if (error instanceof ConfigError || error instanceof LockedError || error.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') console.error(`shardstack: ${error.message}`);
+  else console.error(error);
+  process.exitCode = 2;
+});

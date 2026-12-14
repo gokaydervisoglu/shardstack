@@ -1,0 +1,67 @@
+// `shardstack doctor`: every check a run makes, plus the machine's capacity and leftovers of earlier
+// runs, with what to do about each problem.
+import { checkDocker, checkEnv, checkFiles, checkNode, checkPlatform, checkResources, checkSupabaseCli, failed } from '../checks.mjs';
+import { loadConfig } from '../config.mjs';
+import { baseEnv, dryPlaceholders, fillEnv, hardcodedAddresses } from '../env.mjs';
+import { listTests } from '../inventory.mjs';
+import { liveRunIds } from '../state.mjs';
+import { findStale } from '../supabase.mjs';
+import { MARK, bold, dim, green, red, say } from '../ui.mjs';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
+export async function doctorCommand({ root }) {
+  const checks = [checkNode(), checkPlatform()];
+  let config;
+  try {
+    config = await loadConfig(root);
+    checks.push({ name: 'Config', level: 'pass', detail: path.relative(root, config.file) });
+  } catch (error) {
+    checks.push({ name: 'Config', level: 'fail', detail: error.message });
+    return report(checks);
+  }
+  const env = baseEnv(process.env, { root, appDir: config.paths.app, passEnv: config.safety.passEnv });
+  checks.push(await checkDocker(env), await checkSupabaseCli(env, root), ...checkFiles(config), checkEnv(config));
+  if (!failed(checks).length) checks.push(...await suiteChecks(config, env));
+  checks.push(...(await checkResources(config, root)).checks);
+  const stale = findStale(liveRunIds());
+  const leftovers = stale.containers.length + stale.networks.length + stale.volumes.length;
+  checks.push(leftovers
+    ? { name: 'Leftovers', level: 'warn', detail: `${stale.containers.length} containers, ${stale.volumes.length} volumes, ${stale.networks.length} networks of earlier runs`, fix: 'npx shardstack clean' }
+    : { name: 'Leftovers', level: 'pass', detail: 'none' });
+  return report(checks);
+}
+
+/** Lists the suite and looks for local addresses written into the specs. */
+async function suiteChecks(config, env) {
+  try {
+    const { tests, support, testDirs } = await listTests({ appDir: config.paths.app, shardConfig: config.paths.playwrightShardConfig, env: { ...env, ...fillEnv(config.env, dryPlaceholders(config.ports)) } });
+    const files = [...new Set(tests.map((t) => t.file))];
+    const where = new Map(tests.map((t) => [t.file, path.join(testDirs[t.project] ?? path.dirname(config.paths.playwrightConfig), t.file)]));
+    const out = [{ name: 'Suite', level: 'pass', detail: `${tests.length} tests in ${files.length} files${support.length ? `, support projects: ${support.join(', ')}` : ''}` }];
+    const sources = {};
+    for (const file of files) {
+      try { sources[file] = readFileSync(where.get(file), 'utf8'); } catch { /* unreadable: skip */ }
+    }
+    const found = hardcodedAddresses(sources);
+    if (found.length) {
+      out.push({ name: 'Spec addresses', level: 'warn', detail: found.slice(0, 5).map((f) => `${f.file}:${f.line} ${f.literal}`).join('; ') + (found.length > 5 ? ` and ${found.length - 5} more` : ''),
+        fix: 'use baseURL (page.goto("/path")) and env values instead of fixed local addresses' });
+    } else out.push({ name: 'Spec addresses', level: 'pass', detail: 'no fixed local addresses in the specs' });
+    return out;
+  } catch (error) {
+    return [{ name: 'Suite', level: 'fail', detail: error.message.split('\n').slice(0, 6).join('\n    ') }];
+  }
+}
+
+function report(checks) {
+  say(bold('shardstack doctor\n'));
+  for (const c of checks) {
+    say(`${MARK[c.level]} ${c.name}: ${c.detail}`);
+    if (c.fix && c.level !== 'pass') say(dim(`    → ${c.fix}`));
+  }
+  const bad = failed(checks).length;
+  say('');
+  say(bad ? red(`${bad} problem${bad === 1 ? '' : 's'} to fix before a run.`) : green('Ready to run.'));
+  return bad ? 1 : 0;
+}

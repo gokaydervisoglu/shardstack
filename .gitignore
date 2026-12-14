@@ -1,0 +1,8 @@
+node_modules/
+.shardstack/
+.shardstack-build/
+.next/
+next-env.d.ts
+test-results/
+playwright-report/
+package-lock.json
