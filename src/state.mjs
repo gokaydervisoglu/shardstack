@@ -16,11 +16,11 @@ const readJson = (file, fallback) => {
   try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; }
 };
 
-/** Writes JSON through a temporary file, so a reader never sees half a file. */
-export function writeJson(file, value) {
-  mkdirSync(path.dirname(file), { recursive: true });
+/** Writes JSON through a temporary file with owner-only permissions, so a reader never sees half a file. */
+export function writeJson(file, value, { dirMode } = {}) {
+  mkdirSync(path.dirname(file), dirMode ? { recursive: true, mode: dirMode } : { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, file);
 }
 
@@ -35,7 +35,7 @@ export function acquireLock(outDir, runId) {
   const file = path.join(outDir, 'lock.json');
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      writeFileSync(file, JSON.stringify({ pid: process.pid, runId, startedAt: new Date().toISOString() }), { flag: 'wx' });
+      writeFileSync(file, JSON.stringify({ pid: process.pid, runId, startedAt: new Date().toISOString() }), { flag: 'wx', mode: 0o600 });
       return () => { if (readJson(file, {}).runId === runId) rmSync(file, { force: true }); };
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
@@ -47,24 +47,37 @@ export function acquireLock(outDir, runId) {
   throw new LockedError('could not take the repository lock');
 }
 
-/** The machine-wide registry of runs, shared by every repository on this machine. */
-export const registryDir = () => path.join(os.tmpdir(), 'shardstack-runs');
+/** Stable owner identity for the current OS account (used to scope run registry and Docker labels). */
+export function ownerId() {
+  if (typeof process.getuid === 'function') return `uid-${process.getuid()}`;
+  const raw = process.env.USERNAME || process.env.USER || 'user';
+  return `user-${raw.toLowerCase().replace(/[^a-z0-9_.-]/g, '_')}`;
+}
+
+/** Per-user registry of live runs on this machine, isolated by OS owner to avoid /tmp collisions. */
+export const registryDir = () => path.join(os.tmpdir(), `shardstack-runs-${ownerId()}`);
 
 export function registerRun(runId, root) {
   const file = path.join(registryDir(), `${runId}.json`);
-  writeJson(file, { runId, pid: process.pid, root, startedAt: new Date().toISOString() });
+  writeJson(file, { runId, pid: process.pid, owner: ownerId(), root, startedAt: new Date().toISOString() }, { dirMode: 0o700 });
   return () => rmSync(file, { force: true });
 }
 
-/** Run ids whose process is still alive; entries of dead runs are dropped. */
+/**
+ * Run ids whose process is still alive; entries of dead runs are dropped.
+ * Returns `null` when an existing registry directory cannot be read, so cleanup fails safe
+ * instead of treating active runs as stale.
+ */
 export function liveRunIds() {
+  const dir = registryDir();
+  if (!existsSync(dir)) return new Set();
+  let names;
+  try { names = readdirSync(dir); } catch { return null; }
   const live = new Set();
-  let names = [];
-  try { names = readdirSync(registryDir()); } catch { return live; }
   for (const name of names.filter((n) => n.endsWith('.json'))) {
-    const entry = readJson(path.join(registryDir(), name), null);
+    const entry = readJson(path.join(dir, name), null);
     if (entry && isAlive(entry.pid)) live.add(entry.runId);
-    else rmSync(path.join(registryDir(), name), { force: true });
+    else if (entry) rmSync(path.join(dir, name), { force: true });
   }
   return live;
 }

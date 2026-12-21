@@ -1,17 +1,17 @@
 // Checks made before a run and by `shardstack doctor`. Each returns { name, level, detail, fix? } with
 // level 'pass', 'warn' or 'fail'; a run refuses to start while any check fails.
 import { existsSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
-import { envProblems, dryPlaceholders, fillEnv } from './env.mjs';
-import { autoShardCount } from './plan.mjs';
+import { commandProblems, dotEnvProblems, dryPlaceholders, envProblems, fill, fillEnv, passEnvProblems, userPassEnvValues } from './env.mjs';
+import { autoShardCount, layoutShards } from './plan.mjs';
 import { availableMemoryGiB, cpuTemperatureC, cpuThreads, freeDiskGiB, freeWatchInstances, platform } from './platform.mjs';
+import { resolvePlaywrightPackage } from './playwright.mjs';
 import { run } from './proc.mjs';
-import { supabaseConfigFile } from './supabase.mjs';
+import { getProvider } from './providers/index.mjs';
+import { MIN_SUPABASE_CLI, supabaseProvider } from './providers/supabase.mjs';
 
 export const MIN_NODE = '22.18.0';
-/** Oldest Supabase CLI known to take `start --network-id` and `status -o env`. */
-export const MIN_SUPABASE_CLI = '2.0.0';
+export { MIN_SUPABASE_CLI };
 
 /** Compares dotted versions; returns <0, 0 or >0. */
 export function compareVersions(a, b) {
@@ -35,7 +35,33 @@ export function checkPlatform(p = platform) {
   return warn('Platform', `${p} is not tested`);
 }
 
+/** True when a Docker daemon endpoint string refers to this machine (unix socket, npipe or loopback TCP). */
+export function isLocalDockerEndpoint(endpoint) {
+  const value = String(endpoint ?? '').trim();
+  if (!value) return true;
+  if (/^(unix|npipe):\/\//i.test(value)) return true;
+  if (/^tcp:\/\//i.test(value)) {
+    try {
+      const host = new URL(value).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    } catch { return false; }
+  }
+  // ssh://, http://, https:// or unknown remote schemes are rejected.
+  return false;
+}
+
 export async function checkDocker(env) {
+  const explicitHost = env?.DOCKER_HOST?.trim();
+  if (explicitHost && !isLocalDockerEndpoint(explicitHost)) {
+    return fail('Docker', `DOCKER_HOST points to non-local endpoint (${explicitHost})`, 'unset DOCKER_HOST or switch to a local Docker engine');
+  }
+  if (!explicitHost) {
+    const ctx = await run('docker', ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], { env, timeoutMs: 10000 });
+    const endpoint = ctx.code === 0 ? ctx.out.trim().split('\n')[0] : '';
+    if (endpoint && !isLocalDockerEndpoint(endpoint)) {
+      return fail('Docker', `active Docker context points to non-local endpoint (${endpoint})`, 'run "docker context use default" to target a local Docker engine');
+    }
+  }
   const r = await run('docker', ['info', '--format', '{{.ServerVersion}}'], { env, timeoutMs: 20000 });
   if (r.code === 0) return pass('Docker', `engine ${r.out.trim()}`);
   if (r.code === -1) return fail('Docker', 'docker command not found', 'install Docker (Docker Desktop, OrbStack or Docker Engine)');
@@ -43,21 +69,19 @@ export async function checkDocker(env) {
 }
 
 export async function checkSupabaseCli(env, cwd) {
-  const r = await run('supabase', ['--version'], { env, cwd, timeoutMs: 20000 });
-  if (r.code !== 0) return fail('Supabase CLI', 'supabase command not found', 'npm install --save-dev supabase (or install the CLI globally)');
-  const version = r.out.trim().split('\n')[0];
-  if (compareVersions(version, MIN_SUPABASE_CLI) < 0) return fail('Supabase CLI', `${version} is older than ${MIN_SUPABASE_CLI}`, 'update the Supabase CLI');
-  return pass('Supabase CLI', version);
+  return (await supabaseProvider.checkTools(env, cwd))[0];
+}
+
+export async function checkProviderTools(config, env, cwd) {
+  const provider = getProvider(config.database.provider);
+  return provider.checkTools(env, cwd, config);
 }
 
 export function checkFiles(config) {
   const out = [];
   const rel = (p) => path.relative(config.root, p) || '.';
-  try {
-    const file = supabaseConfigFile(config.paths.supabase);
-    out.push(file ? pass('Supabase project', rel(file))
-      : fail('Supabase project', `no config.toml or config.jsonc in ${rel(config.paths.supabase)}`, 'set supabase.dir in the shardstack config, or run "supabase init"'));
-  } catch (error) { out.push(fail('Supabase project', error.message)); }
+  const provider = getProvider(config.database.provider);
+  out.push(...provider.checkFiles(config));
   out.push(existsSync(config.paths.playwrightConfig) ? pass('Playwright config', rel(config.paths.playwrightConfig))
     : fail('Playwright config', `${rel(config.paths.playwrightConfig)} not found`, 'set playwright.config in the shardstack config'));
   const shard = config.paths.playwrightShardConfig;
@@ -65,10 +89,12 @@ export function checkFiles(config) {
   else if (!readFileSync(shard, 'utf8').includes('shardConfig')) out.push(fail('Shard config', `${rel(shard)} does not call shardConfig()`, 'run "npx shardstack init --force"'));
   else out.push(pass('Shard config', rel(shard)));
   try {
-    const require = createRequire(path.join(config.paths.app, 'package.json'));
-    const version = JSON.parse(readFileSync(require.resolve('@playwright/test/package.json'), 'utf8')).version;
+    const pkgPath = resolvePlaywrightPackage([path.dirname(config.paths.playwrightConfig), config.paths.app, config.root]);
+    const version = JSON.parse(readFileSync(pkgPath, 'utf8')).version;
     out.push(pass('Playwright', version));
-  } catch { out.push(fail('Playwright', '@playwright/test is not installed in the app', 'npm install --save-dev @playwright/test')); }
+  } catch {
+    out.push(fail('Playwright', '@playwright/test is not installed in the Playwright config folder, app or repository root', 'npm install --save-dev @playwright/test'));
+  }
   if (config.app.framework === 'next') {
     const file = ['next.config.ts', 'next.config.mjs', 'next.config.js', 'next.config.cjs', 'next.config.mts'].map((n) => path.join(config.paths.app, n)).find(existsSync);
     if (!file) out.push(warn('Next config', 'no next.config file; each shard needs withShardBuild() to build into its own folder', 'run "npx shardstack init"'));
@@ -81,12 +107,35 @@ export function checkFiles(config) {
   return out;
 }
 
-export function checkEnv(config) {
+export function checkEnv(config, parentEnv = process.env) {
+  const provider = getProvider(config.database.provider);
+  const dryShard = layoutShards(1, 'dryrun00', config.ports, provider)[0];
+  const values = dryPlaceholders(config, provider);
+  const commandValues = config.app.build !== null ? { ...values, buildDir: path.join(config.paths.builds, 'dryrun00', 'shard-1') } : values;
   let filled;
-  try { filled = fillEnv(config.env, dryPlaceholders(config.ports)); } catch (error) { return fail('Shard env', error.message, 'fix the placeholder in the env section'); }
-  const problems = envProblems(filled, config.safety);
-  if (problems.length) return fail('Shard env', problems.join('; '), 'shard values must point to this machine; use {supabase.url} and {app.url}');
-  return pass('Shard env', `${Object.keys(filled).length} variables, all local`);
+  let filledCommands;
+  try {
+    filled = fillEnv(config.env, values);
+    filledCommands = {
+      migrate: config.migrate ? fill(config.migrate, values) : null,
+      seed: config.seed ? fill(config.seed, values) : null,
+      'app.build': config.app.build !== null ? fill(config.app.build, commandValues) : null,
+      'app.start': fill(config.app.start, commandValues),
+    };
+  } catch (error) {
+    return fail('Shard env', error.message, 'fix the placeholder in the shardstack config');
+  }
+  const shardContext = { dbPorts: provider.allowedDbPorts(dryShard) };
+  const effectiveEnv = { ...userPassEnvValues(parentEnv, config.safety.passEnv, filled), ...filled };
+  const scanDirs = [config.root, config.paths.app, path.dirname(config.paths.playwrightConfig)];
+  const problems = [
+    ...passEnvProblems(config.safety.passEnv, config.env, config.safety),
+    ...envProblems(effectiveEnv, config.safety, shardContext),
+    ...commandProblems(filledCommands, config.safety, shardContext),
+    ...dotEnvProblems(scanDirs, config.env, config.safety, shardContext, config.root),
+  ];
+  if (problems.length) return fail('Shard env', problems.join('; '), provider.envHint);
+  return pass('Shard env', `${Object.keys(filled).length} variables, all bound to shard ports`);
 }
 
 /** Machine capacity and the shard count `run` would pick. */

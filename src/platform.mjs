@@ -2,6 +2,7 @@
 // counting free file-watch instances, starting a process tree and stopping it again, and linking a
 // directory. The rest of the package only calls these functions.
 import os from 'node:os';
+import net from 'node:net';
 import { cpSync, existsSync, openSync, readdirSync, readFileSync, statfsSync, symlinkSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
@@ -144,6 +145,49 @@ export function linkOrCopy(target, link) {
 export function isAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+}
+
+/**
+ * Verifies that `127.0.0.1:<port>` is not already bound by another listener on this machine.
+ * Prevents a shard's readiness check from accepting an unrelated pre-existing server.
+ */
+export function checkPortFree(port, host = '127.0.0.1') {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', (err) => {
+      if (err.code === 'EADDRINUSE') reject(new Error(`port ${port} on ${host} is already in use by another process`));
+      else reject(new Error(`could not verify port ${port} on ${host}: ${err.message}`));
+    });
+    server.listen(port, host, () => {
+      server.close((closeErr) => (closeErr ? reject(closeErr) : resolve()));
+    });
+  });
+}
+
+/**
+ * Connects over TCP to `127.0.0.1:<port>` and verifies that a MySQL/MariaDB server greeting packet
+ * arrives from the host's own loopback network namespace (proves Docker daemon locality).
+ */
+export function verifyMysqlHostEndpoint(port, host = '127.0.0.1', timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      if (err) reject(err);
+      else resolve();
+    };
+    socket.setTimeout(timeoutMs, () => finish(new Error(`no MySQL/MariaDB greeting on ${host}:${port} within ${timeoutMs}ms`)));
+    socket.once('error', (err) => finish(new Error(`cannot reach database on ${host}:${port}: ${err.message}`)));
+    socket.once('data', (chunk) => {
+      // MySQL/MariaDB initial handshake packet: 3-byte payload length, 1-byte seq (0), 1-byte protocol version (10).
+      if (chunk.length >= 5 && chunk[3] === 0 && chunk[4] === 10) finish(null);
+      else finish(new Error(`unexpected protocol response on ${host}:${port} (not a MySQL/MariaDB server)`));
+    });
+  });
 }
 
 function readIfExists(file) {
