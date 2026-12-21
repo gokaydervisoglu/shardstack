@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ConfigError, loadConfig, resolveConfig } from '../src/config.mjs';
@@ -115,7 +115,7 @@ test('monorepo Playwright resolution finds @playwright/test next to playwright.c
   writeFileSync(path.join(root, 'tests', 'playwright.shard.config.ts'), 'import { shardConfig } from "shardstack/playwright"; export default shardConfig({});\n');
 
   const resolved = resolvePlaywrightPackage([path.join(root, 'tests'), path.join(root, 'server'), root]);
-  assert.equal(resolved, path.join(root, 'tests', 'node_modules', '@playwright', 'test', 'package.json'));
+  assert.equal(realpathSync(resolved), realpathSync(path.join(root, 'tests', 'node_modules', '@playwright', 'test', 'package.json')));
 
   const cfg = resolveConfig(root, {
     app: { dir: 'server', framework: 'custom', build: null, start: 'node index.js --port {port}' },
