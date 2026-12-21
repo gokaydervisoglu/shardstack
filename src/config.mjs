@@ -6,6 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { getProvider, PROVIDER_NAMES } from './providers/index.mjs';
 import { DEFAULT_EXCLUDES } from './providers/supabase.mjs';
+import { publishedServiceNames, servicePortRange, validateNetworkAndServices } from './services.mjs';
 
 export const CONFIG_FILES = ['shardstack.config.ts', 'shardstack.config.mts', 'shardstack.config.mjs', 'shardstack.config.js', 'shardstack.config.json'];
 export { DEFAULT_EXCLUDES };
@@ -13,10 +14,12 @@ export { DEFAULT_EXCLUDES };
 export const DEFAULTS = Object.freeze({
   app: { dir: '.', framework: 'next', build: 'next build', start: 'next start --hostname 127.0.0.1 --port {port}', readyPath: '/', readyTimeoutSec: 120 },
   supabase: { dir: 'supabase', exclude: DEFAULT_EXCLUDES, isolateNetwork: true },
+  network: { internal: false, dbAlias: 'db' },
+  services: {},
   playwright: { config: 'playwright.config.ts', shardConfig: null },
   migrate: null,
   seed: null,
-  ports: { app: 3100, supabase: 24000, step: 10 },
+  ports: { app: 3100, supabase: 24000, step: 10, services: 38000 },
   shards: { max: 8, perShard: { ramGiB: 1.5, cpuThreads: 2.5, diskGiB: 0.6 }, reserve: { ramGiB: 4, diskGiB: 3 } },
   env: {},
   safety: { allowHosts: ['127.0.0.1', 'localhost', '::1'], passEnv: [], forbidEnv: [] },
@@ -130,6 +133,7 @@ export function validate(c, rawUser = null) {
     const prefix = c.database !== undefined ? 'database' : 'supabase';
     provider.validateConfig(database, problems, prefix);
   }
+  validateNetworkAndServices(c, rawUser, problems);
 
   str(c.playwright?.config, 'playwright.config');
   if (c.playwright?.shardConfig !== null && typeof c.playwright?.shardConfig !== 'string') problems.push('playwright.shardConfig must be a path or null');
@@ -141,6 +145,9 @@ export function validate(c, rawUser = null) {
   const dbPortName = (rawUser?.ports?.supabase !== undefined && rawUser?.ports?.database === undefined) ? 'ports.supabase' : 'ports.database';
   int(ports?.database, dbPortName, 1024, 64000);
   int(ports?.step, 'ports.step', minStep, 100);
+  if (publishedServiceNames(c.services).length || rawUser?.ports?.services !== undefined) {
+    int(ports?.services, 'ports.services', 1024, 64000);
+  }
   int(c.shards?.max, 'shards.max', 1, 32);
 
   if (!isObject(c.env) || Object.values(c.env).some((v) => typeof v !== 'string')) problems.push('env must map variable names to strings');
@@ -160,6 +167,13 @@ export function validate(c, rawUser = null) {
     }
     if (hi > 65535) problems.push(`${provider.name} port range exceeds 65535 (${lo}..${hi}); lower ports.database, ports.step or shards.max`);
     if (appHi > 65535) problems.push(`ports.app range exceeds 65535 (${appLo}..${appHi})`);
+    const svcRange = servicePortRange(ports, c.services, c.shards.max);
+    if (svcRange) {
+      const [sLo, sHi] = svcRange;
+      if (sHi > 65535) problems.push(`ports.services range exceeds 65535 (${sLo}..${sHi})`);
+      if (sHi >= appLo && sLo <= appHi) problems.push(`ports.services (${sLo}..${sHi}) overlaps ports.app (${appLo}..${appHi})`);
+      if (sHi >= lo && sLo <= hi) problems.push(`ports.services (${sLo}..${sHi}) overlaps ${provider.name} port range (${lo}..${hi})`);
+    }
   }
   return problems;
 }

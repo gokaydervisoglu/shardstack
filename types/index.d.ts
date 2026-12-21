@@ -5,10 +5,52 @@
 export type Placeholder =
   | '{app.url}' | '{app.port}' | '{port}' | '{buildDir}'
   | '{db.url}' | '{db.host}' | '{db.port}' | '{db.name}' | '{db.user}' | '{db.password}' | '{db.rootPassword}'
-  | '{db.container}' | '{db.network}'
+  | '{db.container}' | '{db.network}' | '{network.internal}'
+  | `{service.${string}.container}` | `{service.${string}.port}` | `{service.${string}.url}`
   | '{supabase.url}' | '{supabase.dbUrl}' | '{supabase.anonKey}' | '{supabase.serviceRoleKey}'
   | '{supabase.publishableKey}' | '{supabase.secretKey}' | '{supabase.jwtSecret}' | '{supabase.mailUrl}'
   | '{shard.index}' | '{shard.total}' | '{run.id}';
+
+export interface NetworkConfig {
+  /** Create an additional air-gapped `--internal` Docker bridge network per shard and connect the DB container to it. Default false */
+  internal?: boolean;
+  /** DNS alias under which the shard's database container is reachable on the internal network. Default "db" */
+  dbAlias?: string;
+}
+
+export interface SidecarReadyConfig {
+  /** HTTP path to poll on `127.0.0.1:{service.<name>.port}` (requires `port`). */
+  path?: string;
+  /** Command executed inside the sidecar via `docker exec` until exit code 0. */
+  exec?: string[];
+  /** Readiness timeout in seconds (1..300). Default 30 */
+  timeoutSec?: number;
+}
+
+export interface SidecarServiceConfig {
+  /** Docker image to run for this per-shard sidecar. */
+  image: string;
+  /** Optional container command override (supports {placeholders}). */
+  command?: string[];
+  /** Network attachment: "bridge" (default), "internal" (air-gapped only), or "both". */
+  network?: 'bridge' | 'internal' | 'both';
+  /** Extra DNS aliases on the shard network (e.g. external provider hostnames for local mocks). */
+  aliases?: string[];
+  /** Environment variables passed via child-process env (never CLI argv); supports {placeholders}. */
+  env?: Record<string, string>;
+  /** Bind mounts (`hostPath:containerPath[:ro|rw]`); relative host paths resolve against repository root. */
+  volumes?: string[];
+  /** Optional container port to publish strictly on `127.0.0.1`; exposes `{service.<name>.port}` and `{service.<name>.url}`. */
+  port?: number | null;
+  /** Optional readiness probe. */
+  ready?: SidecarReadyConfig | null;
+  /** Extra Linux capabilities added on top of `--cap-drop ALL` (default `[]`). */
+  capAdd?: string[];
+  /** Optional tmpfs mount paths inside the container. */
+  tmpfs?: string[];
+  /** Mount container root filesystem read-only (`--read-only`). Default false */
+  readOnly?: boolean;
+}
 
 export interface SupabaseDatabaseConfig {
   provider: 'supabase';
@@ -73,6 +115,10 @@ export interface ShardstackConfig {
     /** Give every shard its own Docker network bound to 127.0.0.1. Default true */
     isolateNetwork?: boolean;
   };
+  /** Optional air-gapped internal Docker network configuration per shard. */
+  network?: NetworkConfig;
+  /** Optional per-shard Docker sidecar services (mocks, reverse proxies, caches). */
+  services?: Record<string, SidecarServiceConfig>;
   playwright?: {
     /** Your Playwright config. Default "playwright.config.ts" */
     config?: string;
@@ -91,6 +137,8 @@ export interface ShardstackConfig {
     supabase?: number;
     /** Port step between shards (min 10 for supabase, min 1 for mariadb/mysql). */
     step?: number;
+    /** Base loopback port for published sidecar services. Default 38000 */
+    services?: number;
   };
   shards?: {
     max?: number;

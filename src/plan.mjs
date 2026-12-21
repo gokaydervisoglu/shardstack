@@ -1,6 +1,8 @@
 // How a run is laid out: the ports and names of every shard, how many shards the machine can carry,
 // and which spec files each shard runs.
 
+import { layoutServicePorts } from './services.mjs';
+
 /** Supabase services and their offset inside a shard's port block. */
 export const SUPABASE_PORTS = Object.freeze({ inspector: 0, api: 1, db: 2, shadow: 3, pooler: 4, studio: 5, inbucket: 6, smtp: 7, pop3: 8, analytics: 9 });
 
@@ -13,14 +15,16 @@ export const SUPABASE_PORTS = Object.freeze({ inspector: 0, api: 1, db: 2, shado
  * @param {{ app: number, database?: number, supabase?: number, step: number }} ports
  * @param {{ layoutPorts: (index: number, ports: any) => Record<string, any> } | null} [provider]
  */
-export function layoutShards(count, runId, ports, provider = null) {
+export function layoutShards(count, runId, ports, provider = null, services = null) {
   if (!/^[a-z0-9]{8}$/.test(runId)) throw new Error(`invalid run id: ${runId}`);
   return Array.from({ length: count }, (_, i) => {
     const index = i + 1;
     const extra = provider
       ? provider.layoutPorts(index, ports)
       : defaultSupabaseLayout(index, ports);
-    return { index, projectId: `ss_${runId}_${index}`, web: ports.app + index, ...extra };
+    const svcPorts = layoutServicePorts(index, ports, services);
+    const withServices = Object.keys(svcPorts).length ? { services: svcPorts } : {};
+    return { index, projectId: `ss_${runId}_${index}`, web: ports.app + index, ...extra, ...withServices };
   });
 }
 
