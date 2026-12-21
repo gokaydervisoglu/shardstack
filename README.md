@@ -3,65 +3,122 @@
 > **Current release:** `shardstack@0.1.0` · **License:** MIT · **Node.js:** `>=22.18.0`  
 > Türkçe dokümantasyon için [README.tr.md](README.tr.md)
 
-Parallel E2E test orchestration with isolated Supabase instances, Playwright shards, and independent app builds.
+Parallel E2E test orchestration with isolated per-shard databases (**Supabase**, **MariaDB**, or **MySQL**), Playwright shards, and independent app servers.
 
 ## Table of Contents
 
 - [What is ShardStack?](#what-is-shardstack)
 - [How Parallel Orchestration Works](#how-parallel-orchestration-works)
+- [Database Providers](#database-providers)
 - [Shard Isolation & Independent Builds](#shard-isolation--independent-builds)
 - [Requirements & Installation](#requirements--installation)
 - [Quick Start](#quick-start)
 - [Playwright Integration](#playwright-integration)
 - [Next.js Integration](#nextjs-integration)
-- [Custom Frameworks (Non-Next.js)](#custom-frameworks-non-nextjs)
+- [Custom Frameworks & Skipping Per-Shard Builds](#custom-frameworks--skipping-per-shard-builds)
 - [Configuration (`shardstack.config.ts`)](#configuration-shardstackconfigts)
-- [Environment Variables & Safety](#environment-variables--safety)
+- [Environment Variables & Multi-Layer Safety](#environment-variables--multi-layer-safety)
 - [CLI Commands](#cli-commands)
-- [Example Project](#example-project)
+- [Example Projects](#example-projects)
 - [Supported Features & Current Limitations](#supported-features--current-limitations)
 - [License](#license)
 
 ## What is ShardStack?
 
-Running write-heavy Playwright E2E suites against a single shared database forces serial execution or causes flaky cross-test interference. **ShardStack** solves this by giving every shard its **own throwaway local Supabase stack, its own app build, and its own isolated ports**. Shards never share a database or server, so tests that mutate data can safely run side by side, and every run is verified before being reported green.
+Running write-heavy Playwright E2E suites against a single shared database forces serial execution or causes flaky cross-test interference. **ShardStack** solves this by giving every shard its **own throwaway local database instance, its own app server, and its own isolated ports**. Shards never share a database or server, so tests that mutate data can safely run side by side, and every run is verified before being reported green.
 
 ```text
 $ npx shardstack run
 shardstack run 3a2h8cnl: 19 tests in 6 spec files, 3 shards
-  shard 1: 7 tests, ~1m 45s, ports app 3101 / supabase 24011
-  shard 2: 6 tests, ~1m 30s, ports app 3102 / supabase 24021
-  shard 3: 6 tests, ~1m 30s, ports app 3103 / supabase 24031
-[shard 1] database up 21s
-[shard 1] app built 48s
+  shard 1: 7 tests, ~1m 45s, ports app 3101 / mariadb 33101
+  shard 2: 6 tests, ~1m 30s, ports app 3102 / mariadb 33102
+  shard 3: 6 tests, ~1m 30s, ports app 3103 / mariadb 33103
+[shard 1] database up 6s
+[shard 1] migrated 1s
+[shard 1] seeded 0s
+[shard 1] app up 1s
 ...
-✓ Green: 18 passed, 0 failed, 0 flaky, 1 skipped in 2m 10s
+✓ Green: 18 passed, 0 failed, 0 flaky, 1 skipped in 42s
 ```
 
 ## How Parallel Orchestration Works
 
 1. **Inventory & planning:** Lists the Playwright suite and distributes spec files across shards (longest first, using timings recorded in `.shardstack/timings.json`). Tests in the same spec file stay in the same shard.
 2. **Parallel shard startup:** For each shard concurrently:
-   - starts an isolated local Supabase stack via the Supabase CLI with its own project ID (`ss_<runId>_<index>`), port block, and Docker network (bound to `127.0.0.1`), running your repository's real `supabase/` migrations and seed;
-   - builds the app with that shard's environment values into a dedicated build directory;
+   - starts an isolated local database (`supabase`, `mariadb`, or `mysql`) with its own project ID (`ss_<runId>_<index>`), allocated port(s), and loopback-only Docker network (`127.0.0.1`);
+   - verifies resolved shard environment variables against multi-layer database safety checks;
+   - optionally runs `migrate` and `seed` commands against that shard's database;
+   - builds the app into a dedicated build directory (or skips per-shard builds when `app.build: null` in `custom` mode);
    - starts the app on the shard's port, waits for `app.readyPath`, and runs Playwright against it.
 3. **Integrity verification:** Confirms every planned test ran once, skips have a reason, no unplanned tests ran, and no source file changed during the run.
-4. **Automatic cleanup:** Removes every Supabase stack, Docker network, build folder, and process it started — including after failures or `Ctrl-C`.
+4. **Automatic cleanup:** Removes every database stack/container, Docker network, volume, build folder, and process it started — including after failures or `Ctrl-C`.
 
 **Exit codes:** `0` green, `1` test failures, `2` untrustworthy run (shard failed to start, missing/duplicate tests, unreasoned skip, source modified during run, or aborted).
 
+## Database Providers
+
+ShardStack uses a unified `database` provider interface (zero external runtime dependencies):
+
+### Supabase (default)
+```ts
+import { defineConfig } from 'shardstack';
+
+export default defineConfig({
+  app: { dir: '.' },
+  database: { provider: 'supabase', dir: 'supabase' }, // or legacy: supabase: { dir: 'supabase' }
+  playwright: { config: 'playwright.config.ts' },
+  env: {
+    NEXT_PUBLIC_SUPABASE_URL: '{supabase.url}',
+    NEXT_PUBLIC_SUPABASE_ANON_KEY: '{supabase.anonKey}',
+    SUPABASE_SERVICE_ROLE_KEY: '{supabase.serviceRoleKey}',
+    NEXT_PUBLIC_SITE_URL: '{app.url}',
+  },
+});
+```
+Existing `supabase: { ... }` and `ports.supabase` configs remain supported without migration; note that the stricter database safety checks (such as shard port binding and unshadowed `.env*` scanning) also apply to Supabase runs.
+
+### MariaDB & MySQL
+```ts
+import { defineConfig } from 'shardstack';
+
+export default defineConfig({
+  app: {
+    dir: 'server',
+    framework: 'custom',
+    build: null, // skip per-shard builds when app is prebuilt or runtime-configured
+    start: 'node dist/server.js --port {port}',
+    readyPath: '/health',
+  },
+  database: {
+    provider: 'mariadb', // or 'mysql'
+    image: 'mariadb:11.4', // defaults: 'mariadb:11.4' | 'mysql:8.4'
+    tmpfs: true,
+    // initDir: 'db/init', // optional read-only /docker-entrypoint-initdb.d mount
+  },
+  migrate: 'npx prisma migrate deploy',
+  seed: 'node scripts/seed.mjs',
+  playwright: { config: 'tests/playwright.config.ts' },
+  env: {
+    DATABASE_URL: '{db.url}',
+    APP_URL: '{app.url}',
+  },
+});
+```
+
+Each MySQL/MariaDB shard runs in its own Docker container bound strictly to `127.0.0.1:<port>`, with ephemeral cryptographically random credentials passed via container process environment (never CLI arguments), optional `tmpfs` storage, TCP readiness verification, and label-scoped cleanup (`dev.shardstack.project`).
+
 ## Shard Isolation & Independent Builds
 
-- **Ports:** Shard `k` (1-based) gets app port `ports.app + k` (default `3101+`) and a dedicated 10-port Supabase block `ports.supabase + k * ports.step` (default `24010+`).
-- **Supabase instances:** Each shard rewrites a throwaway copy of `supabase/config.toml` or `supabase/config.jsonc` / `config.json` (Supabase CLI 3) with its own `project_id`, ports, `site_url`, and local redirect URLs, while linking your real `migrations/` and `seed.sql`.
-- **Independent builds:** Frameworks like Next.js inline `NEXT_PUBLIC_*` at build time, so each shard builds into its own directory under `.shardstack-build/`.
+- **Ports:** Shard `k` (1-based) gets app port `ports.app + k` (default `3101+`) and database port(s) allocated by the active provider (default `24010+` 10-port blocks for Supabase, `33101+` single ports for MariaDB/MySQL).
+- **Independent builds:** Frameworks like Next.js inline `NEXT_PUBLIC_*` at build time, so each shard builds into its own directory under `.shardstack-build/`. For runtime-configured Node/API servers, set `app.framework: 'custom'` and `app.build: null` to skip redundant per-shard builds.
+- **Monorepo support:** `@playwright/test` is resolved across the Playwright config directory, `app.dir`, and the repository root.
 - **Logs & reports:** Run logs, `plan.json`, per-shard Playwright JSON/blob reports, and a merged HTML report are saved under `.shardstack/runs/<runId>/` (last 5 runs kept).
 
 ## Requirements & Installation
 
 - **Node.js:** `>=22.18.0`
 - **Docker:** Docker Engine, Docker Desktop, or OrbStack
-- **Supabase CLI:** `>=2.0.0` (supports CLI 2 `config.toml` and CLI 3 `config.jsonc` / `config.json`)
+- **Supabase CLI:** `>=2.0.0` (only when using the `supabase` provider)
 - **Playwright:** `@playwright/test` `>=1.45`
 - **OS:** Linux, macOS, or Windows via WSL2
 
@@ -74,16 +131,17 @@ pnpm add -D shardstack
 ## Quick Start
 
 ```sh
-npx shardstack init      # detects app, supabase/, and Playwright config
-npx shardstack doctor    # verifies Docker, Supabase CLI, config, and machine capacity
-npx shardstack run       # runs the suite in parallel shards
+npx shardstack init                          # auto-detects Supabase, Prisma MySQL/MariaDB or Compose
+npx shardstack init --provider mariadb       # or explicitly pick supabase | mariadb | mysql
+npx shardstack doctor                        # verifies Docker, provider setup, safety, and machine capacity
+npx shardstack run                           # runs the suite in parallel shards
 ```
 
 `init` creates or updates:
 
 | File | Purpose |
 | --- | --- |
-| `shardstack.config.ts` | Paths and per-shard environment variable templates |
+| `shardstack.config.ts` | Paths, database provider, and per-shard environment variable templates |
 | `playwright.shard.config.ts` | Wraps your base Playwright config with `shardConfig(base)` |
 | `next.config.*` | Wraps your export with `withShardBuild()` (Next.js apps) |
 | `package.json` | Adds a `test:e2e:parallel` script |
@@ -119,9 +177,9 @@ export default withShardBuild(nextConfig);
 
 Outside of `shardstack run`, `withShardBuild()` is a no-op so `next dev` and `next build` behave normally. During a shard run, it sets a per-shard `distDir` and isolated TypeScript config so parallel builds never collide.
 
-## Custom Frameworks (Non-Next.js)
+## Custom Frameworks & Skipping Per-Shard Builds
 
-For non-Next.js apps, set `app.framework: 'custom'` and provide your own `build` and `start` commands with `{buildDir}` and `{port}` placeholders:
+For non-Next.js apps, set `app.framework: 'custom'` and provide your own `build` and `start` commands with `{buildDir}` and `{port}` placeholders, or set `app.build: null` if your server is prebuilt or needs no per-shard build:
 
 ```ts
 import { defineConfig } from 'shardstack';
@@ -130,15 +188,17 @@ export default defineConfig({
   app: {
     dir: '.',
     framework: 'custom',
-    build: 'npm run build -- --outDir {buildDir}',
-    start: 'npm run preview -- --host 127.0.0.1 --port {port}',
+    build: null,
+    start: 'node server.mjs --port {port}',
     readyPath: '/health',
   },
-  supabase: { dir: 'supabase' },
+  database: { provider: 'mariadb' },
+  migrate: 'node scripts/migrate.mjs',
+  seed: 'node scripts/seed.mjs',
   playwright: { config: 'playwright.config.ts' },
   env: {
-    VITE_SUPABASE_URL: '{supabase.url}',
-    VITE_SUPABASE_ANON_KEY: '{supabase.anonKey}',
+    DATABASE_URL: '{db.url}',
+    APP_URL: '{app.url}',
   },
 });
 ```
@@ -147,74 +207,70 @@ export default defineConfig({
 
 `.ts`, `.mts`, `.mjs`, `.js`, and `.json` config files are supported.
 
-```ts
-import { defineConfig } from 'shardstack';
-
-export default defineConfig({
-  app: { dir: '.' },
-  supabase: { dir: 'supabase' },
-  playwright: { config: 'playwright.config.ts' },
-  env: {
-    NEXT_PUBLIC_SUPABASE_URL: '{supabase.url}',
-    NEXT_PUBLIC_SUPABASE_ANON_KEY: '{supabase.anonKey}',
-    SUPABASE_SERVICE_ROLE_KEY: '{supabase.serviceRoleKey}',
-    NEXT_PUBLIC_SITE_URL: '{app.url}',
-  },
-});
-```
-
 | Field | Default | Description |
 | --- | --- | --- |
-| `app.dir` | `.` | Application directory (supports monorepos, e.g. `web`) |
+| `app.dir` | `.` | Application directory (supports monorepos, e.g. `server` or `web`) |
 | `app.framework` | `next` | `next` or `custom` |
-| `app.build` | `next build` | Build command (`{buildDir}` supported in `custom` mode) |
+| `app.build` | `next build` | Build command (`{buildDir}` supported in `custom` mode), or `null` in `custom` mode to skip per-shard builds |
 | `app.start` | `next start --hostname 127.0.0.1 --port {port}` | Start command (must contain `{port}`) |
 | `app.readyPath` | `/` | Path returning HTTP `< 500` when the app is ready |
-| `supabase.dir` | `supabase` | Directory containing `config.toml` or `config.jsonc`, migrations, and seed |
-| `supabase.exclude` | `studio, imgproxy, edge-runtime, logflare, vector, realtime` | Supabase services skipped per shard |
-| `seed` | `null` | Optional command run once per shard after its database starts |
-| `ports` | `app: 3100, supabase: 24000, step: 10` | Base ports and block step for shards |
+| `database` | `{ provider: 'supabase', ... }` | Database provider config (`supabase`, `mariadb`, or `mysql`) |
+| `supabase` | `{ dir: 'supabase', ... }` | Backwards-compatible shorthand for `database: { provider: 'supabase', ... }` |
+| `migrate` | `null` | Optional command run once per shard after database startup and before `seed` |
+| `seed` | `null` | Optional command run once per shard after database (and `migrate`) startup |
+| `ports` | `app: 3100, database: 24000 (supabase) / 33100 (mysql/mariadb)` | Base ports and step (`ports.supabase` kept as alias) |
 | `shards.max` | `8` | Upper shard limit (bounded by machine capacity in `doctor`) |
 | `env` | `{}` | Per-shard environment variables with placeholders |
-| `safety.allowHosts` | `127.0.0.1, localhost, ::1` | Allowed hosts for URL values in shard env |
+| `safety.allowHosts` | `127.0.0.1, localhost, ::1` | Allowed hosts for URL/DSN/host values in shard env |
 | `safety.passEnv` / `forbidEnv` | `[]` | Parent env allow-list / forbid-list |
 | `skips` | `reason` | `reason` (every skip needs a reason) or `file` (`shardstack.skips.json`) |
 | `temperatureGuard.maxC` | `100` | Pause builds if Linux CPU sensor reaches this temperature (`0` disables) |
 | `timeoutMin` | `60` | Total run timeout in minutes |
 
-## Environment Variables & Safety
+## Environment Variables & Multi-Layer Safety
 
-Available placeholders in `env`:
-- `{supabase.url}`, `{supabase.dbUrl}`, `{supabase.anonKey}`, `{supabase.serviceRoleKey}`, `{supabase.publishableKey}`, `{supabase.secretKey}`, `{supabase.jwtSecret}`, `{supabase.mailUrl}`
-- `{app.url}`, `{app.port}`, `{port}`, `{shard.index}`, `{shard.total}`, `{run.id}`
+Available placeholders in `env`, `migrate`, `seed`, `app.build`, and `app.start`:
+- Generic database: `{db.url}`, `{db.host}`, `{db.port}`, `{db.name}`, `{db.user}`, `{db.password}`, `{db.rootPassword}` (for MySQL/MariaDB)
+- Supabase: `{supabase.url}`, `{supabase.dbUrl}`, `{supabase.anonKey}`, `{supabase.serviceRoleKey}`, `{supabase.publishableKey}`, `{supabase.secretKey}`, `{supabase.jwtSecret}`, `{supabase.mailUrl}`
+- Shard & app: `{app.url}`, `{app.port}`, `{port}`, `{buildDir}`, `{shard.index}`, `{shard.total}`, `{run.id}`
 
-Unknown placeholders fail fast before any shard starts. Parent shell environment variables are **not** forwarded to shards (only `PATH`, `HOME`, Docker/proxy vars, and `safety.passEnv`), preventing production keys in your shell from reaching test servers. Any URL in shard env pointing outside `safety.allowHosts` is rejected.
+ShardStack enforces multiple independent safety layers to prevent accidental connections to a live or developer database:
+1. **Local Docker engine verification:** Rejects non-local `DOCKER_HOST` and remote Docker contexts (`ssh://`, remote `tcp://`), and confirms the shard's `127.0.0.1:<port>` loopback endpoint speaks the MySQL/MariaDB protocol before running migrations or tests.
+2. **Effective child environment & command validation:** Parent shell variables are never forwarded whole. Both `config.env` and any user-forwarded `safety.passEnv` values (plus expanded `migrate`, `seed`, `app.build`, and `app.start` commands) are validated before running.
+3. **Structural URI, DSN, and split-variable parsing:** Parses `mysql://`, `mysql2://`, `mariadb://`, `postgres://`, `postgresql://`, `jdbc:*`, `@tcp(...)` / `@unix(...)`, key=value DSNs, query parameters (`?socket=`, `?host=`, `?port=`), multi-host authorities, and split variables (`DB_HOST`, `MYSQL_HOST`, `PGHOSTADDR`, `DB_PORT`, `MYSQL_TCP_PORT`, `MYSQL_UNIX_PORT`, `PGSERVICE`). Malformed database URLs fail closed.
+4. **Shard port binding verification:** Loopback alone (`127.0.0.1`) is not enough (e.g., local MariaDB or an SSH tunnel on `127.0.0.1:3306`). Database targets must specify an explicit port matching that shard's allocated database port(s), and split DB host variables require an explicit companion port variable.
+5. **`.env*` leakage guard:** Scans `.env`, `.env.local`, `.env.development*`, `.env.test*`, and `.env.production*` across the repository root, `app.dir`, and Playwright config directory for unshadowed database variables, failing closed if an existing `.env*` file is unreadable (without printing secret values).
+6. **Container, network, credential, and cleanup isolation:** MySQL/MariaDB containers run with `--init`, `--security-opt no-new-privileges:true`, `--cap-drop ALL` (with minimal required entrypoint capabilities), bind strictly to `127.0.0.1` (verified via `docker inspect` after startup with fail-safe rollback), receive per-shard random passwords via process env (not CLI argv), verify app/DB ports are free before starting, store run state with owner-only permissions (`0700`/`0600`, per-UID registry), and scope stale cleanup by ShardStack's `dev.shardstack.managed=true`, `dev.shardstack.owner`, and `dev.shardstack.project` labels.
+
+> **Trust boundary:** `migrate`, `seed`, `app.build`, `app.start`, `database.initDir` SQL scripts, and your application/test code are trusted code executed on your machine. Prefer reading database credentials from `env` variables rather than embedding them in command arguments.
 
 ## CLI Commands
 
 | Command | Options / Description |
 | --- | --- |
 | `shardstack run` | `--shards <n>`, `--files a,b`, `--dry-run` (plan only), `--cwd <dir>` |
-| `shardstack doctor` | Checks Node.js, Docker, Supabase CLI, Playwright, config, machine capacity, and leftovers |
-| `shardstack clean` | Removes leftover Docker stacks, networks, build folders, and locks from interrupted runs |
-| `shardstack init` | `--yes`, `--dry-run`, `--force`, `--no-next-wrap` |
+| `shardstack doctor` | Checks Node.js, Docker, provider tools/files, safety, Playwright, machine capacity, and leftovers |
+| `shardstack clean` | Removes leftover Docker stacks/containers, networks, volumes, build folders, and locks from interrupted runs across all providers |
+| `shardstack init` | `--provider supabase\|mariadb\|mysql`, `--yes`, `--dry-run`, `--force`, `--no-next-wrap` |
 
-## Example Project
+## Example Projects
 
-See [`examples/next-supabase`](examples/next-supabase) for a complete Next.js + Supabase + Playwright project configured for ShardStack.
+- [`examples/next-supabase`](examples/next-supabase) — Next.js + Supabase + Playwright
+- [`examples/node-mariadb`](examples/node-mariadb) — Node.js + MariaDB/MySQL + Playwright (with `migrate`, `seed`, and `app.build: null`)
 
 ## Supported Features & Current Limitations
 
 **Supported:**
+- Database providers: **Supabase** (CLI 2 & CLI 3), **MariaDB** (Docker), **MySQL** (Docker)
 - Parallel shard orchestration (up to `shards.max`, bounded by CPU/RAM/disk/inotify limits)
-- Supabase CLI 2 (`config.toml`) and CLI 3 (`config.jsonc` / `config.json`)
-- Next.js (`withShardBuild`) and custom app frameworks (`app.framework: 'custom'`)
-- Linux and macOS (with CPU temperature guard on Linux)
+- Next.js (`withShardBuild`) and custom frameworks (`app.framework: 'custom'`, with optional `app.build: null`)
+- Monorepo layouts (separate `app.dir` and `playwright.config`)
+- **Linux:** verified with unit tests and real Docker E2E runs (Supabase, MariaDB, MySQL)
 
 **Current limitations:**
-- **Supabase + Playwright required:** ShardStack currently targets repositories using Supabase CLI and `@playwright/test`; non-Supabase databases or alternative E2E runners are not yet abstracted.
-- **Native Windows:** Code paths exist, but native Windows is not yet tested — use WSL2 on Windows.
-- **macOS CPU temperature guard:** No sensor reading on macOS; the temperature guard is disabled there.
+- **Playwright runner:** ShardStack currently targets `@playwright/test` suites.
+- **macOS:** Unit tests run in CI and code paths are POSIX-compatible, but Docker Desktop / OrbStack E2E behavior has not been verified locally; macOS has no CPU temperature sensor guard.
+- **Windows:** Use WSL2 on Windows; native Windows is untested (POSIX file permission modes and shell quoting do not provide equivalent guarantees on native Windows).
 
 ## License
 

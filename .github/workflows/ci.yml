@@ -22,9 +22,42 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm test
 
+  example-mysql:
+    name: Example Node + ${{ matrix.provider }}, 2 shards
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - provider: mariadb
+            image: mariadb:11.4
+          - provider: mysql
+            image: mysql:8.4
+    defaults:
+      run:
+        working-directory: examples/node-mariadb
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --no-audit --no-fund
+      - if: matrix.provider == 'mysql'
+        run: node -e "const fs=require('fs'); fs.writeFileSync('shardstack.config.mjs', fs.readFileSync('shardstack.config.mjs','utf8').replace(\"provider: 'mariadb'\",\"provider: 'mysql'\").replace(\"image: 'mariadb:11.4'\",\"image: 'mysql:8.4'\"))"
+      - run: npx shardstack doctor
+      - run: npx shardstack run --shards 2
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shardstack-${{ matrix.provider }}-run
+          path: examples/node-mariadb/.shardstack/runs
+          if-no-files-found: ignore
+
   example:
     # Real Supabase stacks in Docker; started by hand from the Actions tab because it pulls several images.
-    name: Example app, 2 shards
+    name: Example Next + Supabase, 2 shards
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
