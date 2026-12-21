@@ -1,0 +1,63 @@
+name: Experimental ShardStack pilot
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Approved Linux runner with local Docker
+        type: choice
+        options: [ubuntu-24.04, shardstack-benchmark]
+        required: true
+      mode:
+        description: Run the two isolation specs on one runner or split across two jobs
+        type: choice
+        options: [single, matrix]
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shardstack-pilot-${{ inputs.runner }}
+  cancel-in-progress: false
+
+jobs:
+  pilot:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.mode == 'matrix' && '["a","b"]' || '["both"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.0'
+      - name: Prepare the locked reference fixture
+        run: |
+          cp benchmarks/package*.json examples/node-mariadb/
+          npm ci --prefix examples/node-mariadb --ignore-scripts --no-fund --no-audit
+      - name: Prepare database image
+        run: docker pull mariadb:11.4
+      - id: tests
+        uses: ./
+        with:
+          working-directory: examples/node-mariadb
+          sample-host: 'true'
+          shards: ${{ matrix.part == 'both' && '2' || '1' }}
+          files: ${{ matrix.part == 'both' && 'items-a.spec.mjs,items-b.spec.mjs' || format('items-{0}.spec.mjs', matrix.part) }}
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.tests.outputs.shard-report != ''
+        with:
+          name: pilot-${{ github.run_attempt }}-${{ matrix.part }}
+          path: ${{ steps.tests.outputs.shard-report }}
+          include-hidden-files: true
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.tests.outputs.host-report != ''
+        with:
+          name: host-${{ github.run_attempt }}-${{ matrix.part }}
+          path: ${{ steps.tests.outputs.host-report }}
+          retention-days: 7
