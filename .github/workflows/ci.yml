@@ -45,7 +45,14 @@ jobs:
           node-version: '24'
       - run: npm install --no-audit --no-fund
       - if: matrix.provider == 'mysql'
-        run: node -e "const fs=require('fs'); fs.writeFileSync('shardstack.config.mjs', fs.readFileSync('shardstack.config.mjs','utf8').replace(\"provider: 'mariadb'\",\"provider: 'mysql'\").replace(\"image: 'mariadb:11.4'\",\"image: 'mysql:8.4'\"))"
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const src = fs.readFileSync('shardstack.config.mjs', 'utf8')
+              .replace(\"provider: 'mariadb'\", \"provider: 'mysql'\")
+              .replace(\"image: 'mariadb:11.4'\", \"image: 'mysql:8.4'\");
+            fs.writeFileSync('shardstack.config.mjs', src);
+          "
       - run: npx shardstack doctor
       - run: npx shardstack run --shards 2
       - if: always()
