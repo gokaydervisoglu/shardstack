@@ -3,7 +3,7 @@
  * Note: `{buildDir}` is only available in `app.build` and `app.start` when `app.build` is not `null`.
  */
 export type Placeholder =
-  | '{app.url}' | '{app.port}' | '{port}' | '{buildDir}'
+  | '{app.url}' | '{app.port}' | '{port}' | '{buildDir}' | '{files}'
   | '{db.url}' | '{db.host}' | '{db.port}' | '{db.name}' | '{db.user}' | '{db.password}' | '{db.rootPassword}'
   | '{db.container}' | '{db.network}' | '{network.internal}'
   | `{service.${string}.container}` | `{service.${string}.port}` | `{service.${string}.url}`

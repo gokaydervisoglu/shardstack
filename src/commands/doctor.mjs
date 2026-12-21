@@ -47,6 +47,9 @@ async function suiteChecks(config, provider, env) {
       env: { ...env, ...fillEnv(config.env, dryPlaceholders(config, provider)) },
     });
     const files = [...new Set(tests.map((t) => t.file))];
+    if (!tests.length) {
+      return [{ name: 'Suite', level: 'fail', detail: 'no test files found', fix: 'check runner.dir / runner.pattern or playwright.config testDir' }];
+    }
     const defaultDir = config.paths.runnerDir ?? pwDir;
     const where = new Map(tests.map((t) => [t.file, path.join(testDirs[t.project] ?? defaultDir, t.file)]));
     const out = [{ name: 'Suite', level: 'pass', detail: `${tests.length} tests in ${files.length} files${support.length ? `, support projects: ${support.join(', ')}` : ''}` }];

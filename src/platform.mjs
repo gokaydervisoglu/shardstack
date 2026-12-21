@@ -103,6 +103,18 @@ export function startTree(command, { cwd, env, logPath }) {
   return spawn(command, { cwd, env, shell: true, detached: !isWindows, windowsHide: true, stdio: ['ignore', log, log] });
 }
 
+/**
+ * Starts an executable directly with an argument array (no shell), logging to `logPath`, in its
+ * own process tree so stopTree() can end it cleanly without shell-escaping hazards.
+ * @param {string} bin
+ * @param {string[]} args
+ * @param {{ cwd: string, env: NodeJS.ProcessEnv, logPath: string }} options
+ */
+export function startProcess(bin, args, { cwd, env, logPath }) {
+  const log = openSync(logPath, 'a', 0o600);
+  return spawn(bin, args, { cwd, env, shell: false, detached: !isWindows, windowsHide: true, stdio: ['ignore', log, log] });
+}
+
 /** Resolves with the exit code once `child` has exited. */
 export function exited(child) {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(child.exitCode ?? 128);

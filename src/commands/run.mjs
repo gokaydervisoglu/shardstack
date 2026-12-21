@@ -50,7 +50,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   const support = new Set(listing.support);
   const all = listing.tests.filter((t) => !support.has(t.project));
   const tests = selectFiles(all, files);
-  if (!tests.length) { say(yellow('No tests to run.')); return 0; }
+  if (!tests.length) { say(red('✗ No tests matched. Check runner.dir / runner.pattern or --files.')); return 2; }
   const groups = new Set(tests.map((t) => `${t.project}\u0000${t.file}`)).size;
   const { count: capacity } = requested ? { count: requested } : await checkResources(config, root);
   const count = Math.max(1, Math.min(requested ?? capacity, groups, config.shards.max));
@@ -261,7 +261,7 @@ async function runShard({ config, provider, pwSearchDirs, env0, runId, runDir, t
       await step('app up', () => waitForApp(`${appUrl}${config.app.readyPath}`, { child: server, timeoutSec: config.app.readyTimeoutSec }));
     }
     const outcome = await step('tests done', () => runShardTests(config, {
-      shard, total, runId, runDir, shardDir: dir, files, appUrl, env, pwSearchDirs, values: commandValues, shardContext, track, log,
+      shard, total, runId, runDir, shardDir: dir, files, appUrl, env, pwSearchDirs, values: commandValues, shardContext, track, log, secrets: shardSecrets,
     }));
     result.exitCode = outcome.exitCode;
     result.report = outcome.report;

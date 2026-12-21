@@ -139,6 +139,7 @@ export function checkEnv(config, parentEnv = process.env) {
       'app.build': config.app.build !== null ? fill(config.app.build, commandValues) : null,
       'app.start': config.app.start !== null ? fill(config.app.start, commandValues) : null,
       'runner.command': config.runner.type === 'command' ? fill(config.runner.command, { ...values, files: '' }) : null,
+      'runner.args': config.runner.type === 'node-test' && config.runner.args?.length ? config.runner.args.join(' ') : null,
     };
     for (const [name, svc] of Object.entries(config.services ?? {})) {
       if (svc.env) serviceEnvs[name] = fillEnv(svc.env, values);

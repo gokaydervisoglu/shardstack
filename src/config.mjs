@@ -170,18 +170,19 @@ export function validate(c, rawUser = null) {
 
   if (provider && Number.isInteger(ports?.app) && Number.isInteger(ports?.database) && Number.isInteger(ports?.step) && Number.isInteger(c.shards?.max)) {
     const [lo, hi] = provider.portRange(ports, c.shards.max);
+    const hasAppServer = c.app?.start !== null;
     const appLo = ports.app + 1;
     const appHi = ports.app + c.shards.max;
-    if (appHi >= lo && appLo <= hi) {
+    if (hasAppServer && appHi >= lo && appLo <= hi) {
       problems.push(`ports.app overlaps the ${provider.name} port range of the shards (${lo}..${hi})`);
     }
     if (hi > 65535) problems.push(`${provider.name} port range exceeds 65535 (${lo}..${hi}); lower ports.database, ports.step or shards.max`);
-    if (appHi > 65535) problems.push(`ports.app range exceeds 65535 (${appLo}..${appHi})`);
+    if (hasAppServer && appHi > 65535) problems.push(`ports.app range exceeds 65535 (${appLo}..${appHi})`);
     const svcRange = servicePortRange(ports, c.services, c.shards.max);
     if (svcRange) {
       const [sLo, sHi] = svcRange;
       if (sHi > 65535) problems.push(`ports.services range exceeds 65535 (${sLo}..${sHi})`);
-      if (sHi >= appLo && sLo <= appHi) problems.push(`ports.services (${sLo}..${sHi}) overlaps ports.app (${appLo}..${appHi})`);
+      if (hasAppServer && sHi >= appLo && sLo <= appHi) problems.push(`ports.services (${sLo}..${sHi}) overlaps ports.app (${appLo}..${appHi})`);
       if (sHi >= lo && sLo <= hi) problems.push(`ports.services (${sLo}..${sHi}) overlaps ${provider.name} port range (${lo}..${hi})`);
     }
   }
@@ -240,7 +241,8 @@ export function resolveConfig(root, user, file = null) {
 
   const appDir = path.resolve(root, config.app.dir);
   const runner = normalizeRunner(config.runner);
-  const playwrightConfig = path.resolve(root, config.playwright.config);
+  const pwConfigRel = typeof config.playwright?.config === 'string' ? config.playwright.config : 'playwright.config.ts';
+  const playwrightConfig = path.resolve(root, pwConfigRel);
   const providerPaths = provider.resolvePaths(root, database);
 
   return {
@@ -257,7 +259,7 @@ export function resolveConfig(root, user, file = null) {
       ...providerPaths,
       runnerDir: runner.dir ? path.resolve(root, runner.dir) : null,
       playwrightConfig,
-      playwrightShardConfig: path.resolve(root, config.playwright.shardConfig ?? defaultShardConfig(config.playwright.config)),
+      playwrightShardConfig: path.resolve(root, config.playwright?.shardConfig ?? defaultShardConfig(pwConfigRel)),
       out: path.resolve(root, config.outDir),
       builds: path.join(appDir, '.shardstack-build'),
     },

@@ -1,19 +1,30 @@
 // Pluggable test runner abstraction: defaults to Playwright (100% backwards-compatible) and also
-// supports Node's built-in test runner (`node-test`) and generic shell commands (`command`).
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+// supports Node's built-in test runner (`node-test`, invoked directly via argument array without a
+// shell) and generic shell commands (`command`).
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { commandProblems, fill } from '../env.mjs';
+import { commandProblems, fill, redactSecrets } from '../env.mjs';
 import { listTests } from '../inventory.mjs';
-import { exited, startTree } from '../platform.mjs';
+import { exited, startProcess, startTree } from '../platform.mjs';
 import { ENV, playwrightCli } from '../playwright.mjs';
 import { run as runProcess } from '../proc.mjs';
 
 export const RUNNER_TYPES = Object.freeze(['playwright', 'node-test', 'command']);
 const SKIP_DIRS = new Set(['node_modules', '.git', '.shardstack', '.shardstack-build', '.next', 'dist', 'coverage']);
 const REPORTER_PATH = fileURLToPath(new URL('./node-test-reporter.mjs', import.meta.url));
+const RESERVED_NODE_TEST_FLAGS = /^--(?:test-reporter|test-reporter-destination|test-only)(?:=|$)/;
 
 const quote = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `"${arg.replace(/(["\\$`])/g, '\\$1')}"`);
+
+function canonical(p) {
+  try { return realpathSync(p); } catch { return path.resolve(p); }
+}
+
+function isContainedIn(childPath, parentPath) {
+  const rel = path.relative(canonical(parentPath), canonical(childPath));
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
+}
 
 /** Converts a simple filename glob (e.g. `*.test.*`, `*.spec.mjs`) into a RegExp. */
 export function globToRegExp(pattern) {
@@ -21,22 +32,28 @@ export function globToRegExp(pattern) {
   return new RegExp(`^${escaped}$`);
 }
 
-/** Recursively discovers test files matching `pattern` under `dir`, returning sorted POSIX relative paths. */
+/** Recursively discovers test files matching `pattern` under `dir`, enforcing canonical containment. */
 export function discoverFiles(dir, pattern = '*.test.*') {
   if (!existsSync(dir) || !statSync(dir).isDirectory()) return [];
+  const rootCanonical = canonical(dir);
   const matcher = globToRegExp(pattern);
   const out = [];
   const walk = (current) => {
     for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
-        walk(path.join(current, entry.name));
+        if (!isContainedIn(full, rootCanonical)) continue;
+        walk(full);
       } else if (entry.isFile() && matcher.test(entry.name)) {
-        out.push(path.relative(dir, path.join(current, entry.name)).replace(/\\/g, '/'));
+        if (!isContainedIn(full, rootCanonical)) continue;
+        const rel = path.relative(rootCanonical, canonical(full));
+        if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+        out.push(rel.split(path.sep).join('/'));
       }
     }
   };
-  walk(dir);
+  walk(rootCanonical);
   return out.sort();
 }
 
@@ -49,7 +66,7 @@ export function normalizeRunner(runner) {
       type: 'node-test',
       dir: runner.dir ?? 'test',
       pattern: runner.pattern ?? '*.test.*',
-      concurrency: runner.concurrency ?? 1,
+      concurrency: runner.concurrency === undefined ? 1 : runner.concurrency,
       args: Array.isArray(runner.args) ? runner.args : [],
     };
   }
@@ -86,8 +103,16 @@ export function validateRunner(runner, problems) {
     if (runner.concurrency !== undefined && runner.concurrency !== null && (!Number.isInteger(runner.concurrency) || runner.concurrency < 1 || runner.concurrency > 64)) {
       problems.push('runner.concurrency must be an integer between 1 and 64 (or null)');
     }
-    if (runner.args !== undefined && (!Array.isArray(runner.args) || runner.args.some((a) => typeof a !== 'string'))) {
-      problems.push('runner.args must be an array of strings');
+    if (runner.args !== undefined) {
+      if (!Array.isArray(runner.args) || runner.args.some((a) => typeof a !== 'string')) {
+        problems.push('runner.args must be an array of strings');
+      } else {
+        for (const arg of runner.args) {
+          if (RESERVED_NODE_TEST_FLAGS.test(arg)) {
+            problems.push(`runner.args cannot override harness-controlled flag "${arg}"`);
+          }
+        }
+      }
     }
   } else if (type === 'command') {
     if (typeof runner.command !== 'string' || !runner.command.trim()) {
@@ -170,7 +195,7 @@ export async function listSuite(config, { pwSearchDirs, env }) {
 }
 
 /** Executes the active runner's tests for one shard and returns `{ exitCode, report, setupError }`. */
-export async function runShardTests(config, { shard, total, runId, runDir, shardDir, files, appUrl, env, pwSearchDirs, values, shardContext, track, log }) {
+export async function runShardTests(config, { shard, total, runId, runDir, shardDir, files, appUrl, env, pwSearchDirs, values, shardContext, track, log, secrets = [] }) {
   const runner = config.runner;
   const reportJson = path.join(shardDir, 'report.json');
 
@@ -182,8 +207,9 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
       [ENV.index]: String(shard.index), [ENV.total]: String(total), PLAYWRIGHT_HTML_OPEN: 'never',
     };
     const cli = playwrightCli(config.paths.app, pwSearchDirs);
-    const command = [process.execPath, cli, 'test', '-c', config.paths.playwrightShardConfig].map(quote).join(' ');
-    const exitCode = await exited(track(startTree(command, { cwd: config.paths.app, env: pwEnv, logPath: log('playwright') })));
+    const exitCode = await exited(track(startProcess(process.execPath, [cli, 'test', '-c', config.paths.playwrightShardConfig], {
+      cwd: config.paths.app, env: pwEnv, logPath: log('playwright'),
+    })));
     let report = null;
     let setupError = null;
     if (existsSync(reportJson)) {
@@ -196,7 +222,9 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
   if (runner.type === 'node-test') {
     const testDir = config.paths.runnerDir;
     const relFiles = files['node-test'] ?? [];
-    const absFiles = relFiles.map((f) => path.join(testDir, f));
+    const absFiles = relFiles.map((f) => path.join(testDir, ...f.split('/')));
+    const argProblems = commandProblems({ 'runner.args': (runner.args ?? []).join(' ') }, config.safety, shardContext);
+    if (argProblems.length) throw new Error(`unsafe runner.args: ${argProblems.join('; ')}`);
     const args = [
       '--test',
       ...(runner.concurrency ? [`--test-concurrency=${runner.concurrency}`] : []),
@@ -205,7 +233,6 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
       ...(runner.args ?? []),
       ...absFiles,
     ];
-    const command = [process.execPath, ...args].map(quote).join(' ');
     const runnerEnv = {
       ...env,
       [ENV.appUrl]: appUrl,
@@ -215,7 +242,10 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
       SHARDSTACK_TEST_DIR: testDir,
       SHARDSTACK_TEST_FILES: JSON.stringify(relFiles),
     };
-    const exitCode = await exited(track(startTree(command, { cwd: config.root, env: runnerEnv, logPath: log('node-test') })));
+    delete runnerEnv.NODE_TEST_CONTEXT;
+    const exitCode = await exited(track(startProcess(process.execPath, args, {
+      cwd: config.root, env: runnerEnv, logPath: log('node-test'),
+    })));
     let report = null;
     let setupError = null;
     if (existsSync(reportJson)) {
@@ -228,7 +258,10 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
   // runner.type === 'command'
   const testDir = config.paths.runnerDir;
   const relFiles = files.command ?? ['suite'];
-  const quotedFiles = testDir ? relFiles.map((f) => quote(path.join(testDir, f))).join(' ') : '';
+  const absFiles = testDir ? relFiles.map((f) => path.join(testDir, ...f.split('/'))) : [];
+  const manifestFile = path.join(shardDir, 'shard-files.txt');
+  writeFileSync(manifestFile, absFiles.length ? `${absFiles.join('\n')}\n` : '', { mode: 0o600 });
+  const quotedFiles = absFiles.map(quote).join(' ');
   const filledCommand = fill(runner.command, { ...values, files: quotedFiles });
   const problems = commandProblems({ 'runner.command': filledCommand }, config.safety, shardContext);
   if (problems.length) throw new Error(`unsafe runner.command: ${problems.join('; ')}`);
@@ -241,12 +274,14 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
     [ENV.index]: String(shard.index),
     [ENV.total]: String(total),
     SHARDSTACK_FILES: JSON.stringify(relFiles),
+    SHARDSTACK_FILES_FILE: manifestFile,
   };
   const exitCode = await exited(track(startTree(filledCommand, { cwd: config.root, env: runnerEnv, logPath: logFile })));
   const durationMs = Date.now() - t0;
-  const errTail = exitCode !== 0 && existsSync(logFile)
+  const rawTail = exitCode !== 0 && existsSync(logFile)
     ? readFileSync(logFile, 'utf8').trim().split('\n').slice(-5).join('\n') || `command exited ${exitCode}`
     : (exitCode !== 0 ? `command exited ${exitCode}` : null);
+  const errTail = rawTail ? redactSecrets(rawTail, secrets) : null;
   const perFileMs = Math.max(1, Math.round(durationMs / Math.max(1, relFiles.length)));
   const report = {
     config: { metadata: { shardstack: { mode: 'run', runId, shard: shard.index } } },

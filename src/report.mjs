@@ -96,6 +96,16 @@ export function evaluate({ planned, support = [], runId, shards, skips, allowedS
     }
   }
   for (const key of seen.keys()) if (!plannedSet.has(key)) { counts.unplanned++; problems.push({ code: 'TEST_NOT_PLANNED', key }); }
+  // Never report green if a shard's test runner exited non-zero without accounting for it via failures/problems.
+  for (const shard of shards) {
+    if (shard.setupError) continue;
+    if (shard.exitCode !== null && shard.exitCode !== undefined && shard.exitCode !== 0) {
+      const explained = failures.some((f) => f.shard === shard.index) || problems.some((p) => p.shard === shard.index);
+      if (!explained) {
+        problems.push({ code: 'SHARD_NONZERO_EXIT', shard: shard.index, detail: `test runner exited with code ${shard.exitCode}` });
+      }
+    }
+  }
   if (sourceStart && sourceEnd && sourceStart.hash !== sourceEnd.hash) problems.push({ code: 'SOURCE_CHANGED', detail: 'files changed while the run was going; the result does not describe one version of the code' });
   const exitCode = problems.length ? 2 : failures.length ? 1 : 0;
   return { ok: exitCode === 0, exitCode, counts, failures, problems, warnings };
