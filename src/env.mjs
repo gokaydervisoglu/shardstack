@@ -58,7 +58,7 @@ export function placeholders(shard, stack, run, provider = null, config = null) 
 
 /** Fills {name} placeholders; an unknown name is an error, so a typo never reaches a server as text. */
 export function fill(template, values) {
-  return template.replace(/\{([a-zA-Z.]+)\}/g, (whole, name) => {
+  return template.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (whole, name) => {
     if (!(name in values)) throw new Error(`unknown placeholder ${whole} (known: ${Object.keys(values).map((k) => `{${k}}`).join(', ')})`);
     return values[name];
   });
@@ -171,7 +171,7 @@ function inspectDsnNetworkSpecs(name, text, allowed, dbPorts, containerTargets, 
 }
 
 /** Parses semicolon- or space-delimited key=value connection strings (e.g. libpq or ODBC/MySQL DSN). */
-function inspectKeyValueDsn(name, text, allowed, dbPorts, problems) {
+function inspectKeyValueDsn(name, text, allowed, dbPorts, containerTargets, problems) {
   if (!/(?:^|[;\s])(?:host|hostaddr|server|addr|socket|unix_socket|socketpath|service)\s*=/i.test(text)) return;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text.trim())) return;
   const hosts = [];
@@ -188,6 +188,7 @@ function inspectKeyValueDsn(name, text, allowed, dbPorts, problems) {
   }
   if (hasSocket) problems.push(`${name} specifies a Unix socket, which bypasses shard port isolation`);
   if (hasService) problems.push(`${name} specifies a database service profile, which cannot be verified as local`);
+  const normalizedHosts = [];
   for (const rawHost of hosts) {
     if (!rawHost || rawHost.startsWith('/')) {
       problems.push(`${name} points to a Unix socket host, which bypasses shard port isolation`);
@@ -195,21 +196,37 @@ function inspectKeyValueDsn(name, text, allowed, dbPorts, problems) {
       problems.push(`${name} lists multiple database hosts; a shard must connect to one local database`);
     } else {
       const host = normalizeHost(rawHost);
-      if (!allowed.has(host)) problems.push(`${name} points to ${host}, which is not in safety.allowHosts`);
+      normalizedHosts.push(host);
+      if (!containerTargets.has(host) && !allowed.has(host)) {
+        problems.push(`${name} points to ${host}, which is not in safety.allowHosts`);
+      }
     }
   }
-  if (hosts.length && dbPorts) {
+  if (normalizedHosts.length && dbPorts) {
+    const allContainer = normalizedHosts.every((h) => containerTargets.has(h));
+    const expectedPorts = allContainer
+      ? new Set(normalizedHosts.flatMap((h) => [...(containerTargets.get(h) ?? [])]))
+      : dbPorts;
     if (!ports.length) {
       problems.push(`${name} omits an explicit port and would fall back to the default database port`);
     } else {
       for (const portVal of ports) {
         const port = Number(portVal);
-        if (!Number.isInteger(port) || !dbPorts.has(port)) {
-          problems.push(`${name} targets port ${portVal}, which is not this shard's allocated database port (${[...dbPorts].join(', ')})`);
+        if (!Number.isInteger(port) || !expectedPorts.has(port)) {
+          problems.push(`${name} targets port ${portVal}, which is not this shard's allocated database port (${[...expectedPorts].join(', ')})`);
         }
       }
     }
   }
+}
+
+/** Classifies a split DB host/port variable into its client family so cross-family vars never authorize each other. */
+function splitVarFamily(name) {
+  const up = String(name).toUpperCase();
+  if (/^PG(?:HOST|HOSTADDR|PORT)$/.test(up) || /(?:^|_)POSTGRES/.test(up) || /_PG_?(?:HOST|PORT)/.test(up)) return 'pg';
+  if (/(?:^|_)MYSQL_?/.test(up)) return 'mysql';
+  if (/(?:^|_)MARIADB_?/.test(up)) return 'mariadb';
+  return 'generic';
 }
 
 /** Structurally inspects one variable value for host, socket and shard-port safety violations. */
@@ -248,7 +265,7 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
       problems.push(`${name} points to ${host}, which is not in safety.allowHosts`);
     }
     if (isDb) {
-      const expectedPorts = containerPorts ?? dbPorts;
+      const overrideHosts = [];
       for (const [k, v] of url.searchParams.entries()) {
         const lk = k.toLowerCase();
         if (SOCKET_QUERY_KEYS.has(lk) && v) {
@@ -261,26 +278,41 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
             problems.push(`${name} sets query parameter "${k}" to multiple hosts`);
           } else {
             const qHost = normalizeHost(v);
-            if (!containerTargets.has(qHost) && !allowed.has(qHost)) problems.push(`${name} query parameter "${k}" points to ${qHost}, which is not in safety.allowHosts`);
-          }
-        }
-        if (lk === 'port' && v && expectedPorts) {
-          const qp = Number(v);
-          if (!Number.isInteger(qp) || !expectedPorts.has(qp)) {
-            problems.push(`${name} query parameter "port" targets ${v}, which is not this shard's allocated database port (${[...expectedPorts].join(', ')})`);
+            overrideHosts.push(qHost);
+            if (!containerTargets.has(qHost) && !allowed.has(qHost)) {
+              problems.push(`${name} query parameter "${k}" points to ${qHost}, which is not in safety.allowHosts`);
+            }
+            if (host && qHost !== host && (containerPorts || containerTargets.has(qHost))) {
+              problems.push(`${name} query parameter "${k}" (${qHost}) conflicts with URL host (${host})`);
+            }
           }
         }
         if (lk === 'service' && v) {
           problems.push(`${name} sets query parameter "service", which cannot be verified as local`);
         }
       }
-      if (expectedPorts) {
+      // Effective destination ports: if any query host/hostaddr overrides to a non-container host,
+      // enforce host shard ports (`dbPorts`) rather than container-internal ports.
+      const effectivePorts = overrideHosts.length
+        ? (overrideHosts.every((h) => containerTargets.has(h))
+          ? new Set(overrideHosts.flatMap((h) => [...(containerTargets.get(h) ?? [])]))
+          : dbPorts)
+        : (containerPorts ?? dbPorts);
+      for (const [k, v] of url.searchParams.entries()) {
+        if (k.toLowerCase() === 'port' && v && effectivePorts) {
+          const qp = Number(v);
+          if (!Number.isInteger(qp) || !effectivePorts.has(qp)) {
+            problems.push(`${name} query parameter "port" targets ${v}, which is not this shard's allocated database port (${[...effectivePorts].join(', ')})`);
+          }
+        }
+      }
+      if (effectivePorts) {
         if (!url.port) {
           problems.push(`${name} omits an explicit port and would fall back to the default database port; use {db.url} or {db.port}`);
         } else {
           const port = Number(url.port);
-          if (!expectedPorts.has(port)) {
-            problems.push(`${name} targets port ${port}, which is not this shard's allocated database port (${[...expectedPorts].join(', ')})`);
+          if (!effectivePorts.has(port)) {
+            problems.push(`${name} targets port ${port}, which is not this shard's allocated database port (${[...effectivePorts].join(', ')})`);
           }
         }
       }
@@ -294,7 +326,7 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
 
   // 2. Non-URL DSN formats (@tcp, @unix, key=value).
   inspectDsnNetworkSpecs(name, value, allowed, dbPorts, containerTargets, problems);
-  inspectKeyValueDsn(name, value, allowed, dbPorts, problems);
+  inspectKeyValueDsn(name, value, allowed, dbPorts, containerTargets, problems);
 
   // 3. Split database host / port / socket / service-profile variables (non-URI).
   if (!tokens.length && trimmed) {
@@ -313,8 +345,9 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
       }
     } else if (DB_PORT_VAR.test(name) && dbPorts) {
       const port = Number(trimmed);
-      const validContainerPort = Boolean(shardContext?.allowContainerSplitPort)
-        && [...containerTargets.values()].some((ports) => ports.has(port));
+      const family = splitVarFamily(name);
+      const allowedContainerPorts = shardContext?.containerFamilies?.get(family) ?? null;
+      const validContainerPort = Boolean(allowedContainerPorts && allowedContainerPorts.has(port));
       if (!Number.isInteger(port) || (!dbPorts.has(port) && !validContainerPort)) {
         problems.push(`${name} targets port ${trimmed}, which is not this shard's allocated database port (${[...dbPorts].join(', ')})`);
       }
@@ -336,31 +369,47 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
  */
 export function envProblems(env, safety, shardContext = null) {
   const allowed = new Set(safety.allowHosts.map(normalizeHost));
-  const containerHosts = new Set((shardContext?.dbContainers ?? []).map((e) => normalizeHost(e.host)));
+  const containerMap = new Map();
+  for (const e of shardContext?.dbContainers ?? []) {
+    if (e?.host) containerMap.set(normalizeHost(e.host), new Set(e.ports ?? []));
+  }
   const problems = [];
-  const splitHostVars = [];
-  const splitHostValues = [];
-  let hasSplitPortVar = false;
+  const hostsByFamily = new Map(); // family -> [{ name, host }]
+  const portsByFamily = new Set();
 
   for (const [name, value] of Object.entries(env)) {
     const trimmed = String(value ?? '').trim();
-    if (trimmed && !extractUriTokens(trimmed).length && DB_HOST_VAR.test(name) && !trimmed.startsWith('/')) {
-      splitHostVars.push(name);
-      splitHostValues.push(normalizeHost(trimmed));
+    if (!trimmed || extractUriTokens(trimmed).length) continue;
+    if (DB_HOST_VAR.test(name) && !trimmed.startsWith('/')) {
+      const fam = splitVarFamily(name);
+      const list = hostsByFamily.get(fam) ?? [];
+      list.push({ name, host: normalizeHost(trimmed) });
+      hostsByFamily.set(fam, list);
+    }
+    if (DB_PORT_VAR.test(name)) portsByFamily.add(splitVarFamily(name));
+  }
+
+  // Only authorize a container-internal port for a split port var when ALL split host vars in
+  // the SAME connection family point to a valid shard DB container.
+  const containerFamilies = new Map();
+  for (const [fam, entries] of hostsByFamily.entries()) {
+    if (entries.length && entries.every((e) => containerMap.has(e.host))) {
+      containerFamilies.set(fam, new Set(entries.flatMap((e) => [...(containerMap.get(e.host) ?? [])])));
     }
   }
-  const allowContainerSplitPort = splitHostValues.length > 0 && splitHostValues.every((h) => containerHosts.has(h));
-  const effectiveContext = shardContext ? { ...shardContext, allowContainerSplitPort } : null;
+  const effectiveContext = shardContext ? { ...shardContext, containerFamilies } : null;
 
   for (const [name, value] of Object.entries(env)) {
     if (safety.forbidEnv.includes(name) && value) problems.push(`${name} is set, but the config forbids it in a shard`);
     inspectValue(name, value, allowed, effectiveContext, problems);
-    const trimmed = String(value ?? '').trim();
-    if (trimmed && !extractUriTokens(trimmed).length && DB_PORT_VAR.test(name)) hasSplitPortVar = true;
   }
 
-  if (shardContext?.dbPorts && splitHostVars.length && !hasSplitPortVar) {
-    problems.push(`${splitHostVars.join(', ')} set without an explicit shard database port variable (e.g. DB_PORT: '{db.port}')`);
+  if (shardContext?.dbPorts) {
+    for (const [fam, entries] of hostsByFamily.entries()) {
+      if (!portsByFamily.has(fam)) {
+        problems.push(`${entries.map((e) => e.name).join(', ')} set without an explicit shard database port variable (e.g. DB_PORT: '{db.port}')`);
+      }
+    }
   }
   return problems;
 }

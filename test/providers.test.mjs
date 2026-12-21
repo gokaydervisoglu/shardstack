@@ -289,5 +289,27 @@ test('providers expose {db.container} and {db.network} placeholders in dry-run a
     env: { DB_HOST: '{db.container}', DB_PORT: '3306' },
   });
   assert.equal(checkEnv(splitContainerValid).level, 'pass');
->>>>>>> 30e4101 (feat(placeholders): expose {db.container} and {db.network} placeholders (#4))
+
+  // H1: query hostaddr=127.0.0.1 override on container URL must be rejected
+  const queryOverrideBypass = resolveConfig('/repo', {
+    database: { provider: 'supabase' },
+    env: { DATABASE_URL: 'postgresql://postgres:postgres@{db.container}:5432/postgres?hostaddr=127.0.0.1' },
+  });
+  assert.equal(checkEnv(queryOverrideBypass).level, 'fail');
+
+  // H2: DB_HOST={db.container} must NOT authorize unrelated family MYSQL_TCP_PORT=3306
+  const crossFamilyBypass = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DB_HOST: '{db.container}', DB_PORT: '3306', MYSQL_TCP_PORT: '3306' },
+  });
+  assert.equal(checkEnv(crossFamilyBypass).level, 'fail');
+
+  // L1: key=value DSN targeting shard container + container port is accepted
+  const kvContainer = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DSN: 'host={db.container};port=3306;database={db.name}' },
+  });
+  assert.equal(checkEnv(kvContainer).level, 'pass');
 });
