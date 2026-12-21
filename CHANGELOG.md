@@ -2,6 +2,28 @@
 
 All notable changes to `shardstack` are documented in this file.
 
+## [0.3.0] - 2026-12-21
+
+### Added
+- **Built-in air-gapped internal Docker network & per-shard sidecar services (#3, PR #8):**
+  - Opt-in `network: { internal: true, dbAlias: 'db' }` creates a per-shard `--internal` (zero-internet) Docker bridge network, attaches the shard database container under `dbAlias`, and exposes `{network.internal}`.
+  - Declarative `services.<name>` sidecar definitions supporting `network: 'bridge' | 'internal' | 'both'`, DNS `aliases`, repo-bounded `volumes`, `tmpfs`, `readOnly`, explicit safe `capAdd` allow-list (`SAFE_SIDECAR_CAPS`), HTTP/exec `ready` probes, and strict `127.0.0.1` loopback publishing (`ports.services`, `{service.<name>.container|port|url}`).
+  - Hardened by default (`--init`, `no-new-privileges:true`, `--cap-drop ALL`), short-lived `0600` `--env-file` delivery (never exposing secrets in CLI `argv` or host Docker CLI env), and pre-/post-start `docker inspect` verification.
+- **Database container & network placeholders (#4, PR #7):**
+  - Exposed `{db.container}` and `{db.network}` across `mariadb`, `mysql`, and `supabase` providers (live runs and `doctor`/`--dry-run`).
+  - Strict shard container target allow-listing in `envProblems()` and `commandProblems()`, blocking conflicting `?host=`/`?hostaddr=` overrides and cross-family split DB port bypasses.
+- **Pluggable non-Playwright test runners (#5, PR #9):**
+  - Added `runner: { type: 'node-test', dir, pattern, concurrency, args }` (direct argument-array execution without a shell, built-in zero-dependency `node-test-reporter.mjs` preserving per-file completeness, skip-reason enforcement, and `timings.json` balancing) and `runner: { type: 'command', command, dir, pattern }` (with `{files}` and `SHARDSTACK_FILES_FILE`).
+  - Added `app.start: null` support for `app.framework: 'custom'` database-only suites without an HTTP server.
+  - Added `SHARD_NONZERO_EXIT` verdict integrity check so an unexplained non-zero runner exit can never produce a green verdict.
+
+### Fixed
+- **Cross-provider stale Docker cleanup (#2, PR #6):** Deduplicated stale containers, volumes, and networks across providers (`deduplicateStale`), scoped Supabase network discovery by `dev.shardstack.provider`, switched `removeAllStale()` to 3 global phases (containers → volumes → networks) for one-pass sidecar crash recovery, and propagated discovery/removal errors cleanly.
+
+### Notes on Compatibility & Platform Support
+- Zero external runtime dependencies maintained; existing `v0.1.0` and `v0.2.0` configs (including `supabase: {}` and default Playwright runner) continue to work unchanged.
+- Verified with 88 unit/integration tests on Linux & macOS (Node 22.18 & 24), strict TypeScript checks, and real Docker E2E runs on Linux (Supabase, MariaDB 11.4, MySQL 8.4, air-gapped sidecars, `node-test`, `command`, and crash-recovery cleanup). Native Windows remains untested (use WSL2).
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
