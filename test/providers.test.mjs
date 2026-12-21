@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ConfigError, loadConfig, resolveConfig } from '../src/config.mjs';
 import { checkEnv, checkFiles } from '../src/checks.mjs';
-import { getProvider, PROVIDER_NAMES } from '../src/providers/index.mjs';
+import { deduplicateStale, getProvider, PROVIDER_NAMES, removeAllStale } from '../src/providers/index.mjs';
 import { ENV, resolvePlaywrightPackage, shardConfig } from '../src/playwright.mjs';
 import { configSource, detect, guessEnv, placeholderFor } from '../src/commands/init.mjs';
 
@@ -195,4 +195,39 @@ test('shardConfig overrides project-level use.baseURL including support projects
       else process.env[k] = prev[k];
     }
   }
+});
+
+test('deduplicateStale and removeAllStale never remove overlapping resources twice (#2)', () => {
+  const calls = [];
+  const p1 = {
+    name: 'supabase',
+    removeStale(s) {
+      calls.push({ provider: 'supabase', ...s });
+      return { containers: s.containers.length, volumes: s.volumes.length, networks: s.networks.length, errors: [] };
+    },
+  };
+  const p2 = {
+    name: 'mariadb',
+    removeStale(s) {
+      calls.push({ provider: 'mariadb', ...s });
+      return { containers: s.containers.length, volumes: s.volumes.length, networks: s.networks.length, errors: [] };
+    },
+  };
+  const found = deduplicateStale([
+    { provider: p1, stale: { containers: ['c1'], volumes: ['v1'], networks: ['ss_abcd1234_1_net'], errors: [] } },
+    { provider: p2, stale: { containers: ['c1', 'c2'], volumes: ['v1'], networks: ['ss_abcd1234_1_net', 'ss_abcd1234_1_int'], errors: ['warn-1'] } },
+  ]);
+  assert.deepEqual(found.containers, ['c1', 'c2']);
+  assert.deepEqual(found.volumes, ['v1']);
+  assert.deepEqual(found.networks, ['ss_abcd1234_1_net', 'ss_abcd1234_1_int']);
+  assert.deepEqual(found.errors, ['warn-1']);
+
+  const removed = removeAllStale(found);
+  assert.equal(removed.containers, 2);
+  assert.equal(removed.volumes, 1);
+  assert.equal(removed.networks, 2);
+  assert.deepEqual(removed.errors, ['warn-1']);
+  // 3-phase ordering across all providers: all containers -> all volumes -> all networks
+  const kinds = calls.map((c) => `${c.provider}:${c.containers.length ? 'c' : c.volumes.length ? 'v' : 'n'}`);
+  assert.deepEqual(kinds, ['supabase:c', 'mariadb:c', 'supabase:v', 'supabase:n', 'mariadb:n']);
 });

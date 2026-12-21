@@ -252,11 +252,15 @@ export function removeStaleMysql({ containers, volumes, networks, errors: discov
   const errors = [...discoveryErrors];
   const attempt = (args) => {
     try { dockerSync(args); return true; }
-    catch (error) { errors.push(`docker ${args[0]} failed: ${tail(error.stderr ?? error.message, 2)}`); return false; }
+    catch (error) {
+      const msg = tail(error.stderr ?? error.message, 2);
+      if (!/not found|no such/i.test(msg)) errors.push(`docker ${args[0]} failed: ${msg}`);
+      return false;
+    }
   };
   return {
-    containers: containers.length && attempt(['rm', '-f', '-v', ...containers]) ? containers.length : 0,
-    volumes: volumes.length && attempt(['volume', 'rm', '-f', ...volumes]) ? volumes.length : 0,
+    containers: containers.filter((id) => attempt(['rm', '-f', '-v', id])).length,
+    volumes: volumes.filter((v) => attempt(['volume', 'rm', '-f', v])).length,
     networks: networks.filter((n) => attempt(['network', 'rm', n])).length,
     errors,
   };

@@ -11,6 +11,7 @@ import { run } from './proc.mjs';
 
 const PROJECT_LABEL = 'com.supabase.cli.project';
 const NETWORK_LABEL = 'dev.shardstack.root';
+const PROVIDER_LABEL = 'dev.shardstack.provider';
 const BINDING_OPTION = 'com.docker.network.bridge.host_binding_ipv4';
 /** Entries of the repository's supabase/ directory that are local state, never shared with a shard. */
 const NOT_LINKED = new Set(['config.toml', 'config.jsonc', 'config.json', '.temp', '.branches', '.gitignore']);
@@ -194,7 +195,7 @@ export async function startStack(shard, { root, workdir, exclude, isolateNetwork
   if (!OWN_PROJECT_ID.test(shard.projectId)) throw new Error(`refusing to start a stack with a foreign project id: ${shard.projectId}`);
   const args = ['start', '--workdir', workdir];
   if (isolateNetwork) {
-    docker(['network', 'create', '--driver', 'bridge', '--opt', `${BINDING_OPTION}=127.0.0.1`, '--label', `${NETWORK_LABEL}=${root}`, networkOf(shard)]);
+    docker(['network', 'create', '--driver', 'bridge', '--opt', `${BINDING_OPTION}=127.0.0.1`, '--label', `${NETWORK_LABEL}=${root}`, '--label', `${PROVIDER_LABEL}=supabase`, networkOf(shard)]);
     args.push('--network-id', networkOf(shard));
   }
   if (exclude.length) args.push('--exclude', exclude.join(','));
@@ -256,23 +257,38 @@ export async function removeStack(shard, { workdir, env }) {
  * @param {Set<string>} liveRunIds
  */
 export function findStale(liveRunIds) {
-  const lines = (args) => { try { return docker(args).split('\n').map((l) => l.trim()).filter(Boolean); } catch { return []; } };
+  const errors = [];
+  const lines = (args) => {
+    try { return docker(args).split('\n').map((l) => l.trim()).filter(Boolean); }
+    catch (error) { errors.push(`docker ${args[0]} failed: ${tail(error.stderr ?? error.message, 2)}`); return []; }
+  };
   const stale = (projectId) => OWN_PROJECT_ID.test(projectId) && !liveRunIds.has(runIdOfProject(projectId));
   const containers = lines(['ps', '-a', '--filter', `label=${PROJECT_LABEL}`, '--format', `{{.ID}}\t{{.Label "${PROJECT_LABEL}"}}`])
     .map((l) => l.split('\t')).filter(([, project]) => stale(project)).map(([id]) => id);
   const volumes = lines(['volume', 'ls', '--filter', `label=${PROJECT_LABEL}`, '--format', `{{.Name}}\t{{.Label "${PROJECT_LABEL}"}}`])
     .map((l) => l.split('\t')).filter(([, project]) => stale(project)).map(([name]) => name);
-  const networks = lines(['network', 'ls', '--filter', `label=${NETWORK_LABEL}`, '--format', '{{.Name}}'])
-    .filter((name) => stale(name.replace(/_net$/, '')));
-  return { containers, volumes, networks };
+  const networks = lines(['network', 'ls', '--filter', `label=${NETWORK_LABEL}`, '--format', `{{.Name}}\t{{.Label "${PROVIDER_LABEL}"}}`])
+    .map((l) => l.split('\t'))
+    .filter(([name, provider]) => (!provider || provider === 'supabase') && stale(name.replace(/_net$/, '')))
+    .map(([name]) => name);
+  return { containers, volumes, networks, errors };
 }
 
-/** Removes what findStale() returned; returns the counts removed. */
-export function removeStale({ containers, volumes, networks }) {
-  const attempt = (args) => { try { docker(args); return true; } catch { return false; } };
+/** Removes what findStale() returned resource-by-resource; returns counts removed and any errors. */
+export function removeStale({ containers, volumes, networks, errors: discoveryErrors = [] }) {
+  const errors = [...discoveryErrors];
+  const attempt = (args) => {
+    try { docker(args); return true; }
+    catch (error) {
+      const msg = tail(error.stderr ?? error.message, 2);
+      if (!/not found|no such/i.test(msg)) errors.push(`docker ${args[0]} failed: ${msg}`);
+      return false;
+    }
+  };
   return {
-    containers: containers.length && attempt(['rm', '-f', ...containers]) ? containers.length : 0,
-    volumes: volumes.length && attempt(['volume', 'rm', '-f', ...volumes]) ? volumes.length : 0,
+    containers: containers.filter((id) => attempt(['rm', '-f', id])).length,
+    volumes: volumes.filter((v) => attempt(['volume', 'rm', '-f', v])).length,
     networks: networks.filter((n) => attempt(['network', 'rm', n])).length,
+    errors,
   };
 }
