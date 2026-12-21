@@ -90,6 +90,34 @@ export interface MysqlDatabaseConfig {
 
 export type DatabaseConfig = SupabaseDatabaseConfig | MysqlDatabaseConfig;
 
+export interface PlaywrightRunnerConfig {
+  type: 'playwright';
+}
+
+export interface NodeTestRunnerConfig {
+  type: 'node-test';
+  /** Directory containing test files, relative to repository root. Default "test" */
+  dir?: string;
+  /** Filename glob pattern for test discovery. Default "*.test.*" */
+  pattern?: string;
+  /** Concurrency inside each shard (`--test-concurrency`). Default 1 */
+  concurrency?: number | null;
+  /** Extra CLI flags passed to `node --test`. Default [] */
+  args?: string[];
+}
+
+export interface CommandRunnerConfig {
+  type: 'command';
+  /** Command run in each shard; receives `{files}` when `dir` is set, plus all standard placeholders. */
+  command: string;
+  /** Optional directory to discover and shard test files across shards. Default null */
+  dir?: string | null;
+  /** Filename glob pattern when `dir` is set. Default "*.test.*" */
+  pattern?: string;
+}
+
+export type RunnerConfig = PlaywrightRunnerConfig | NodeTestRunnerConfig | CommandRunnerConfig;
+
 export interface ShardstackConfig {
   app?: {
     /** Folder of the app, relative to the repository root. Default "." */
@@ -98,8 +126,8 @@ export interface ShardstackConfig {
     framework?: 'next' | 'custom';
     /** Build command, run in app.dir. Set to null (custom framework only) to skip per-shard builds. Default "next build" */
     build?: string | null;
-    /** Start command; must contain {port}. Default "next start --hostname 127.0.0.1 --port {port}" */
-    start?: string;
+    /** Start command; must contain {port}. Set to null (custom framework only) for database-only suites without an HTTP server. Default "next start --hostname 127.0.0.1 --port {port}" */
+    start?: string | null;
     /** Path that answers once the app is up. Default "/" */
     readyPath?: string;
     readyTimeoutSec?: number;
@@ -119,6 +147,8 @@ export interface ShardstackConfig {
   network?: NetworkConfig;
   /** Optional per-shard Docker sidecar services (mocks, reverse proxies, caches). */
   services?: Record<string, SidecarServiceConfig>;
+  /** Pluggable test runner configuration. Defaults to `{ type: 'playwright' }`. */
+  runner?: RunnerConfig;
   playwright?: {
     /** Your Playwright config. Default "playwright.config.ts" */
     config?: string;

@@ -1,6 +1,6 @@
 // Checks made before a run and by `shardstack doctor`. Each returns { name, level, detail, fix? } with
 // level 'pass', 'warn' or 'fail'; a run refuses to start while any check fails.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { commandProblems, dotEnvProblems, dryPlaceholders, envProblems, fill, fillEnv, passEnvProblems, userPassEnvValues } from './env.mjs';
 import { autoShardCount, layoutShards } from './plan.mjs';
@@ -88,18 +88,27 @@ export function checkFiles(config) {
   const rel = (p) => path.relative(config.root, p) || '.';
   const provider = getProvider(config.database.provider);
   out.push(...provider.checkFiles(config));
-  out.push(existsSync(config.paths.playwrightConfig) ? pass('Playwright config', rel(config.paths.playwrightConfig))
-    : fail('Playwright config', `${rel(config.paths.playwrightConfig)} not found`, 'set playwright.config in the shardstack config'));
-  const shard = config.paths.playwrightShardConfig;
-  if (!existsSync(shard)) out.push(fail('Shard config', `${rel(shard)} not found`, 'run "npx shardstack init"'));
-  else if (!readFileSync(shard, 'utf8').includes('shardConfig')) out.push(fail('Shard config', `${rel(shard)} does not call shardConfig()`, 'run "npx shardstack init --force"'));
-  else out.push(pass('Shard config', rel(shard)));
-  try {
-    const pkgPath = resolvePlaywrightPackage([path.dirname(config.paths.playwrightConfig), config.paths.app, config.root]);
-    const version = JSON.parse(readFileSync(pkgPath, 'utf8')).version;
-    out.push(pass('Playwright', version));
-  } catch {
-    out.push(fail('Playwright', '@playwright/test is not installed in the Playwright config folder, app or repository root', 'npm install --save-dev @playwright/test'));
+  if (config.runner.type === 'playwright') {
+    out.push(existsSync(config.paths.playwrightConfig) ? pass('Playwright config', rel(config.paths.playwrightConfig))
+      : fail('Playwright config', `${rel(config.paths.playwrightConfig)} not found`, 'set playwright.config in the shardstack config'));
+    const shard = config.paths.playwrightShardConfig;
+    if (!existsSync(shard)) out.push(fail('Shard config', `${rel(shard)} not found`, 'run "npx shardstack init"'));
+    else if (!readFileSync(shard, 'utf8').includes('shardConfig')) out.push(fail('Shard config', `${rel(shard)} does not call shardConfig()`, 'run "npx shardstack init --force"'));
+    else out.push(pass('Shard config', rel(shard)));
+    try {
+      const pkgPath = resolvePlaywrightPackage([path.dirname(config.paths.playwrightConfig), config.paths.app, config.root]);
+      const version = JSON.parse(readFileSync(pkgPath, 'utf8')).version;
+      out.push(pass('Playwright', version));
+    } catch {
+      out.push(fail('Playwright', '@playwright/test is not installed in the Playwright config folder, app or repository root', 'npm install --save-dev @playwright/test'));
+    }
+  } else {
+    out.push(pass('Test runner', config.runner.type));
+    if (config.paths.runnerDir) {
+      const ok = existsSync(config.paths.runnerDir) && statSync(config.paths.runnerDir).isDirectory();
+      out.push(ok ? pass('Test directory', rel(config.paths.runnerDir))
+        : fail('Test directory', `${rel(config.paths.runnerDir)} not found`, 'set runner.dir to an existing directory'));
+    }
   }
   if (config.app.framework === 'next') {
     const file = ['next.config.ts', 'next.config.mjs', 'next.config.js', 'next.config.cjs', 'next.config.mts'].map((n) => path.join(config.paths.app, n)).find(existsSync);
@@ -128,7 +137,8 @@ export function checkEnv(config, parentEnv = process.env) {
       migrate: config.migrate ? fill(config.migrate, values) : null,
       seed: config.seed ? fill(config.seed, values) : null,
       'app.build': config.app.build !== null ? fill(config.app.build, commandValues) : null,
-      'app.start': fill(config.app.start, commandValues),
+      'app.start': config.app.start !== null ? fill(config.app.start, commandValues) : null,
+      'runner.command': config.runner.type === 'command' ? fill(config.runner.command, { ...values, files: '' }) : null,
     };
     for (const [name, svc] of Object.entries(config.services ?? {})) {
       if (svc.env) serviceEnvs[name] = fillEnv(svc.env, values);
@@ -148,7 +158,7 @@ export function checkEnv(config, parentEnv = process.env) {
     dbContainers,
   };
   const effectiveEnv = { ...userPassEnvValues(parentEnv, config.safety.passEnv, filled), ...filled };
-  const scanDirs = [config.root, config.paths.app, path.dirname(config.paths.playwrightConfig)];
+  const scanDirs = [config.root, config.paths.app, path.dirname(config.paths.playwrightConfig), ...(config.paths.runnerDir ? [config.paths.runnerDir] : [])];
   const problems = [
     ...passEnvProblems(config.safety.passEnv, config.env, config.safety),
     ...envProblems(effectiveEnv, config.safety, shardContext),
