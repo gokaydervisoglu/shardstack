@@ -1,6 +1,6 @@
 # shardstack
 
-> **Güncel sürüm:** `shardstack@0.1.0` · **Lisans:** MIT · **Node.js:** `>=22.18.0`  
+> **Güncel sürüm:** `shardstack@0.2.0` · **Lisans:** MIT · **Node.js:** `>=22.18.0`  
 > English documentation: [README.md](README.md)
 
 İzole veritabanı örnekleri (**Supabase**, **MariaDB** veya **MySQL**), Playwright shard'ları ve bağımsız uygulama sunucularıyla paralel E2E test orkestrasyonu.

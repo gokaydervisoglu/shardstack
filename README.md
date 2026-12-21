@@ -1,6 +1,6 @@
 # shardstack
 
-> **Current release:** `shardstack@0.1.0` · **License:** MIT · **Node.js:** `>=22.18.0`  
+> **Current release:** `shardstack@0.2.0` · **License:** MIT · **Node.js:** `>=22.18.0`  
 > Türkçe dokümantasyon için [README.tr.md](README.tr.md)
 
 Parallel E2E test orchestration with isolated per-shard databases (**Supabase**, **MariaDB**, or **MySQL**), Playwright shards, and independent app servers.
