@@ -12,7 +12,7 @@ export const newRunId = () => {
   return [...randomBytes(8)].map((b) => alphabet[b % alphabet.length]).join('');
 };
 
-const readJson = (file, fallback) => {
+export const readJson = (file, fallback) => {
   try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; }
 };
 
@@ -57,10 +57,26 @@ export function ownerId() {
 /** Per-user registry of live runs on this machine, isolated by OS owner to avoid /tmp collisions. */
 export const registryDir = () => path.join(os.tmpdir(), `shardstack-runs-${ownerId()}`);
 
-export function registerRun(runId, root) {
+export function registerRun(runId, root, runDir) {
   const file = path.join(registryDir(), `${runId}.json`);
-  writeJson(file, { runId, pid: process.pid, owner: ownerId(), root, startedAt: new Date().toISOString() }, { dirMode: 0o700 });
+  writeJson(file, { runId, pid: process.pid, owner: ownerId(), root, runDir, startedAt: new Date().toISOString() }, { dirMode: 0o700 });
   return () => rmSync(file, { force: true });
+}
+
+/** Observation must never prune entries or acquire repository locks. */
+export function listRegisteredRuns() {
+  const dir = registryDir();
+  let names;
+  try { names = readdirSync(dir); } catch (error) { return error.code === 'ENOENT' ? [] : null; }
+  const entries = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const entry = readJson(path.join(dir, name), null);
+    if (entry && name === `${entry.runId}.json` && typeof entry.root === 'string' && Number.isInteger(entry.pid)) {
+      entries.push({ ...entry, alive: isAlive(entry.pid) });
+    }
+  }
+  return entries;
 }
 
 /**

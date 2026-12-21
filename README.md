@@ -1,6 +1,9 @@
 # shardstack
 
-> **Current release:** `shardstack@0.2.0` · **License:** MIT · **Node.js:** `>=22.18.0`  
+[![Latest release](https://img.shields.io/github/v/release/gokaydervisoglu/shardstack?style=for-the-badge&label=Release&color=18181b)](https://github.com/gokaydervisoglu/shardstack/releases/latest)
+
+> **License:** MIT · **Node.js:** `>=22.18.0`
+>
 > Türkçe dokümantasyon için [README.tr.md](README.tr.md)
 
 Parallel E2E test orchestration with isolated per-shard databases (**Supabase**, **MariaDB**, or **MySQL**), Playwright shards, and independent app servers.
@@ -251,9 +254,25 @@ ShardStack enforces multiple independent safety layers to prevent accidental con
 | Command | Options / Description |
 | --- | --- |
 | `shardstack run` | `--shards <n>`, `--files a,b`, `--dry-run` (plan only), `--cwd <dir>` |
+| `shardstack monitor` | Observe runs for the current OS user. Output options `--once`, `--json`, `--jsonl` |
 | `shardstack doctor` | Checks Node.js, Docker, provider tools/files, safety, Playwright, machine capacity, and leftovers |
 | `shardstack clean` | Removes leftover Docker stacks/containers, networks, volumes, build folders, and locks from interrupted runs across all providers |
 | `shardstack init` | `--provider supabase\|mariadb\|mysql`, `--yes`, `--dry-run`, `--force`, `--no-next-wrap` |
+
+### Live monitoring
+
+Open two terminals at the repository root. Start the monitor in the first, then the run in the second. The example requires Docker and its npm dependencies.
+
+```sh
+node bin/shardstack.mjs monitor --interval 500
+node bin/shardstack.mjs run --cwd examples/node-mariadb --shards 2
+```
+
+`shardstack monitor` shows registered runs for the current OS user by default. Filter with `--cwd <dir>` or `--run <id>`. The single-run repository lock still applies. Monitoring never loads project config, binds ports, deletes entries or signals a run. Press q to quit, ↑/↓ to move between shards, Tab to jump to the next run, j/k to scroll, p for ports, d for Docker and r to refresh.
+
+Outside a terminal the default is a single table (`--once`). Use `--json` for a snapshot or `--jsonl` for one JSON object per refresh (schema v1, `MonitorSnapshot`). The default is `--interval 1000` with a minimum of 250 ms. Docker samples refresh about every three seconds. Use `--no-docker` to disable them. Unknown metrics are `null` in JSON. Host CPU uses `ps` on macOS and for the first Linux sample, then interval usage on Linux where available. Host RAM sums process-tree RSS. The table adds Docker usage when available. A listener with unconfirmed ownership is marked `~`. Conflicts (`!`) include overlapping planned ports.
+
+The run directory holds `status.json` for lifecycle and cleanup. Each supported shard writes test counts in `progress.json`. Playwright retries count once. Node counts top-level results with an unknown total. Custom commands have `null` progress. The JSONL stream includes one final refresh after a run unregisters. The interactive view keeps the last observed result on screen while waiting for another run. Use a terminal at least 96 columns wide for progress bars and estimated times. Set `NO_COLOR=1` to disable color. Short phases can finish between samples. Use `summary.json` for the final verdict.
 
 ## Example Projects
 

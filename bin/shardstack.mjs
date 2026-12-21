@@ -10,6 +10,7 @@ Usage: shardstack <command> [options]
 
 Commands:
   run       run the suite in shards (default)
+  monitor   watch registered runs without controlling them
   doctor    check the machine and the repository
   clean     remove what stopped runs left behind
   init      set up this repository
@@ -18,6 +19,16 @@ Options for run:
   --shards <n>      number of shards (default: as many as the machine carries)
   --files <a,b>     only these spec files (name, file name or path)
   --dry-run         list the suite and show the plan; start nothing
+
+Options for monitor:
+  --all             all runs for this OS user (default)
+  --run <id>        filter by run id
+  --cwd <dir>       filter by repository
+  --interval <ms>   refresh every 1000 ms by default (minimum 250)
+  --once            print a single table (default outside a terminal)
+  --json            print one JSON snapshot
+  --jsonl           stream newline-delimited JSON
+  --no-docker       skip Docker queries
 
 Options for init:
   --provider <name> database provider: supabase, mariadb or mysql
@@ -36,6 +47,8 @@ async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      all: { type: 'boolean' }, run: { type: 'string' }, interval: { type: 'string' },
+      once: { type: 'boolean' }, json: { type: 'boolean' }, jsonl: { type: 'boolean' }, 'no-docker': { type: 'boolean' },
       shards: { type: 'string' }, files: { type: 'string' }, provider: { type: 'string' },
       'dry-run': { type: 'boolean' }, yes: { type: 'boolean', short: 'y' },
       force: { type: 'boolean' }, 'no-next-wrap': { type: 'boolean' }, cwd: { type: 'string' },
@@ -50,6 +63,9 @@ async function main() {
   }
   const root = values.cwd ? (await import('node:path')).resolve(values.cwd) : process.cwd();
   const command = positionals[0] ?? 'run';
+  if (command !== 'monitor' && ['all', 'run', 'interval', 'once', 'json', 'jsonl', 'no-docker'].some(k => k in values)) {
+    throw new ConfigError('monitor options require the monitor command');
+  }
   switch (command) {
     case 'run': {
       const shards = values.shards === undefined ? undefined : Number(values.shards);
@@ -58,6 +74,7 @@ async function main() {
       const { runCommand } = await import('../src/commands/run.mjs');
       return runCommand({ root, shards, files, dryRun: values['dry-run'] });
     }
+    case 'monitor': return (await import('../src/commands/monitor.mjs')).monitorCommand({ ...values, root: values.cwd ? root : undefined });
     case 'doctor': return (await import('../src/commands/doctor.mjs')).doctorCommand({ root });
     case 'clean': return (await import('../src/commands/clean.mjs')).cleanCommand({ root });
     case 'init': return (await import('../src/commands/init.mjs')).initCommand({ root, provider: values.provider, yes: values.yes, dryRun: values['dry-run'], force: values.force, nextWrap: !values['no-next-wrap'] });

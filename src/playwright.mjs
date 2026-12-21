@@ -3,6 +3,7 @@
 // planned for this shard, against the shard's own app, and writes its reports where the harness reads
 // them. Projects other projects depend on (setup, teardown) run in every shard, because each shard has
 // its own database and app.
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -59,7 +60,8 @@ export function shardConfig(base) {
     use: { ...base.use, baseURL: appUrl },
     outputDir: required(ENV.outputDir),
     metadata: { ...(base.metadata ?? {}), shardstack: { runId: required(ENV.runId), shard: Number(index), total: Number(required(ENV.total)) } },
-    reporter: [['list'], ['json', { outputFile: required(ENV.reportJson) }], ['blob', { outputDir: required(ENV.blobDir), fileName: `shard-${index}.zip` }]],
+    reporter: [['list'], ['json', { outputFile: required(ENV.reportJson) }], ['blob', { outputDir: required(ENV.blobDir), fileName: `shard-${index}.zip` }],
+      ...(process.env.SHARDSTACK_PROGRESS_FILE ? [[fileURLToPath(new URL('./runners/progress.mjs', import.meta.url))]] : [])],
     projects: (base.projects ?? [{}]).map((project) => {
       const name = project.name ?? '';
       // Override project-level use.baseURL (including support projects) so no project bypasses the shard's app.

@@ -195,3 +195,44 @@ export interface ShardstackConfig {
 
 export declare function defineConfig(config: ShardstackConfig): ShardstackConfig;
 export declare const DEFAULTS: Readonly<Required<Omit<ShardstackConfig, 'database'>>>;
+
+/** One monitor --json response or one line from monitor --jsonl. */
+export interface MonitorSnapshot {
+  schemaVersion: 1;
+  timestamp: string;
+  registryReadable: boolean;
+  host: { platform: string; cpuThreads: number; availableRamGiB: number; cpuTempC: number | null };
+  staleLeftovers: { containers: number; volumes: number; networks: number } | null;
+  runs: Array<{
+    runId: string;
+    root: string;
+    pid: number;
+    alive: boolean;
+    startedAt: string;
+    elapsedMs: number;
+    state: string;
+    provider: string | null;
+    runner: string | null;
+    portConflicts: Array<{ index: number; name?: string; port?: number; reason: string }>;
+    shards: MonitorShard[];
+  }>;
+}
+
+export interface MonitorShard {
+  index: number;
+  projectId: string;
+  state: string;
+  elapsedMs: number;
+  plannedMs: number;
+  stepMs: number | null;
+  pids: Partial<Record<'app' | 'runner' | 'step', number>>;
+  ports: Record<string, {
+    port: number;
+    status: 'bound' | 'listening' | 'free' | 'conflict' | 'unknown';
+    listener: number | null;
+    conflict: string | null;
+  }>;
+  resources: Record<'hostCpuPct' | 'hostRamMiB' | 'dockerCpuPct' | 'dockerRamMiB' | 'totalCpuPct' | 'totalRamMiB', number | null>;
+  progress: { total: number | null; completed: number; passed: number; failed: number; skipped: number; flaky: number } | null;
+  cleanup: { state: string; remainingProcesses: number; containers: number | null; networks: number | null; volumes: number | null };
+}

@@ -2,6 +2,17 @@
 
 All notable changes to `shardstack` are documented in this file.
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- Live terminal monitor for concurrent ShardStack runs, with shard progress, process and Docker resource usage, port conflicts, and cleanup status.
+- Keyboard navigation with a visible shard selection, automatic scrolling, and a layout that adapts to terminal width.
+- Versioned JSON snapshots and JSONL streaming for automation, with optional Docker sampling.
+
+### Documentation
+- Added monitor usage and keyboard controls in English and Turkish.
+- Added a dynamic latest-release badge to both READMEs.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

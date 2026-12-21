@@ -1,6 +1,6 @@
 {
   "name": "shardstack",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Run Playwright E2E tests in parallel, each shard against its own throwaway database (Supabase, MariaDB or MySQL), app server and ports.",
   "type": "module",
   "license": "MIT",

@@ -3,6 +3,7 @@
 // per-file completeness, skip-reason, timing and shard-attribution guarantees as Playwright.
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
+import { progressWriter } from './progress.mjs';
 import { redactSecrets } from '../env.mjs';
 
 function canonical(p) {
@@ -28,6 +29,7 @@ export default async function* shardstackNodeTestReporter(source) {
   const testDir = process.env.SHARDSTACK_TEST_DIR ?? process.cwd();
   const expectedFiles = JSON.parse(process.env.SHARDSTACK_TEST_FILES ?? '[]');
   const files = new Map();
+  const progress = progressWriter();
 
   const ensure = (rel) => {
     if (!files.has(rel)) {
@@ -66,6 +68,7 @@ export default async function* shardstackNodeTestReporter(source) {
     }
 
     if (nesting !== 0) continue;
+    progress.record(isTodo || isSkip ? 'skipped' : event.type === 'test:fail' ? 'failed' : 'passed');
     entry.sawEvent = true;
     const ms = Number(data.details?.duration_ms ?? 0);
     if (Number.isFinite(ms) && ms > 0) entry.durationMs += ms;
@@ -84,6 +87,7 @@ export default async function* shardstackNodeTestReporter(source) {
     }
   }
 
+  progress.flush();
   const suites = [...files.values()].map((entry) => {
     let status = 'expected';
     const annotations = [];

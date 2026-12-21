@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveConfig } from '../src/config.mjs';
@@ -129,6 +129,8 @@ test('node-test reporter catches failures, mixed pass+unreasoned skips, and synt
       files: { 'node-test': ['mixed-skip.test.mjs'] }, appUrl: 'http://127.0.0.1:3101', env: process.env,
       pwSearchDirs: [tmp], values: {}, shardContext: {}, track, log,
     });
+    const progress = JSON.parse(readFileSync(path.join(shardDir, 'progress.json'), 'utf8'));
+    assert.deepEqual(progress, { total: null, completed: 2, passed: 1, failed: 0, skipped: 1, flaky: 0 });
     const vSkip = evaluate({
       planned: ['node-test|mixed-skip.test.mjs|mixed-skip.test.mjs'], runId: 'abcd1234',
       shards: [{ index: 1, ...rSkip }], skips: 'reason', sourceStart: null, sourceEnd: null,

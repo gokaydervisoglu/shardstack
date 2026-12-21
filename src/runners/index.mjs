@@ -201,7 +201,7 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
 
   if (runner.type === 'playwright') {
     const pwEnv = {
-      ...env,
+      ...env, SHARDSTACK_PROGRESS_FILE: path.join(shardDir, 'progress.json'),
       [ENV.files]: JSON.stringify(files), [ENV.appUrl]: appUrl, [ENV.outputDir]: path.join(shardDir, 'test-results'),
       [ENV.reportJson]: reportJson, [ENV.blobDir]: path.join(runDir, 'blob'), [ENV.runId]: runId,
       [ENV.index]: String(shard.index), [ENV.total]: String(total), PLAYWRIGHT_HTML_OPEN: 'never',
@@ -239,6 +239,7 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
       [ENV.runId]: runId,
       [ENV.index]: String(shard.index),
       [ENV.total]: String(total),
+      SHARDSTACK_PROGRESS_FILE: path.join(shardDir, 'progress.json'),
       SHARDSTACK_TEST_DIR: testDir,
       SHARDSTACK_TEST_FILES: JSON.stringify(relFiles),
     };

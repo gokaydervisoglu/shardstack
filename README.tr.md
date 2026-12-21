@@ -1,6 +1,9 @@
 # shardstack
 
-> **Güncel sürüm:** `shardstack@0.2.0` · **Lisans:** MIT · **Node.js:** `>=22.18.0`  
+[![Güncel sürüm](https://img.shields.io/github/v/release/gokaydervisoglu/shardstack?style=for-the-badge&label=Release&color=18181b)](https://github.com/gokaydervisoglu/shardstack/releases/latest)
+
+> **Lisans:** MIT · **Node.js:** `>=22.18.0`
+>
 > English documentation: [README.md](README.md)
 
 İzole veritabanı örnekleri (**Supabase**, **MariaDB** veya **MySQL**), Playwright shard'ları ve bağımsız uygulama sunucularıyla paralel E2E test orkestrasyonu.
@@ -251,9 +254,25 @@ ShardStack, bir shard'ın canlı veya yerel geliştirme veritabanına yanlışl�
 | Komut | Seçenekler / Açıklama |
 | --- | --- |
 | `shardstack run` | `--shards <n>`, `--files a,b`, `--dry-run` (yalnızca plan), `--cwd <dir>` |
+| `shardstack monitor` | Aynı kullanıcıya ait koşuları izler. Çıktı seçenekleri `--once`, `--json`, `--jsonl` |
 | `shardstack doctor` | Node.js, Docker, sağlayıcı araç/dosyaları, güvenlik, Playwright, makine kapasitesi ve artıkları kontrol eder |
 | `shardstack clean` | Yarım kalan koşulardan kalan tüm sağlayıcılara ait Docker stack/konteyner, ağ, volume, build klasörü ve kilitleri temizler |
 | `shardstack init` | `--provider supabase\|mariadb\|mysql`, `--yes`, `--dry-run`, `--force`, `--no-next-wrap` |
+
+### Canlı izleme
+
+Depo kökünde iki ayrı terminal açın. İlk terminalde monitor’ü, ikincisinde koşuyu başlatın. Örnek için Docker ve örneğin npm bağımlılıkları gerekir.
+
+```sh
+node bin/shardstack.mjs monitor --interval 500
+node bin/shardstack.mjs run --cwd examples/node-mariadb --shards 2
+```
+
+`shardstack monitor` varsayılan olarak aynı işletim sistemi kullanıcısının kayıtlı koşularını gösterir. `--cwd <dizin>` ve `--run <id>` ile filtreleyin. Aynı depoda koşu kilidi geçerlidir. Monitor yapılandırmayı çalıştırmaz, port açmaz, kayıt silmez ve koşuya sinyal göndermez. `q` ile çıkın. ↑/↓ shard seçer, Tab bir sonraki koşuya geçer, j/k kaydırır, p portları, d Docker ayrıntılarını gösterir, r yeniler.
+
+Terminal dışında varsayılan çıktı tek tablodur (`--once`). `--json` bir anlık görüntü, `--jsonl` her yenilemede bir JSON satırı verir (şema v1, `MonitorSnapshot`). `--interval 1000` varsayılandır, alt sınır 250 ms’dir. Docker yaklaşık üç saniyede bir örneklenir. `--no-docker` bu sorguları kapatır. Bilinmeyen ölçümler JSON’da `null` olur. Linux’ta ilk CPU ölçümü ve macOS ölçümleri `ps` değeridir. Sonraki Linux ölçümleri mümkünse örnekler arası CPU tüketimini gösterir. RAM süreç ağacının RSS toplamıdır. Docker verisi varsa tabloya eklenir. Port sahipliği görünmüyorsa dinleyici `~` ile işaretlenir. Çakışma uyarısı `!` planlanan portların kesişmesini de kapsar.
+
+Koşu dizininde `status.json` aşamaları ve temizliği, shard dizininde `progress.json` test sayılarını tutar. Playwright tekrarları tek test sayılır. Node testlerinde üst düzey sonuçlar sayılır, toplam bilinmez. Özel komutta ilerleme `null` olur. Tamamlanan koşu JSONL akışında son bir kez görünür. Etkileşimli ekranda yeni bir koşu beklenirken son gözlemlenen sonuç görünür kalır. İlerleme çubukları ve tahmini süreler için en az 96 sütun kullanın. Renkleri kapatmak için `NO_COLOR=1` ayarlayın. Kısa aşamalar iki yenileme arasında bitebilir. Kesin sonuç için `summary.json` dosyasına bakın.
 
 ## Örnek Projeler
 
