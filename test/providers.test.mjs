@@ -231,3 +231,85 @@ test('deduplicateStale and removeAllStale never remove overlapping resources twi
   const kinds = calls.map((c) => `${c.provider}:${c.containers.length ? 'c' : c.volumes.length ? 'v' : 'n'}`);
   assert.deepEqual(kinds, ['supabase:c', 'mariadb:c', 'supabase:v', 'supabase:n', 'mariadb:n']);
 });
+
+test('providers expose {db.container} and {db.network} placeholders in dry-run and live contexts (#4)', () => {
+  const mariaConfig = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'docker run --network {db.network} -p 127.0.0.1:{port}:3000 app' },
+    database: { provider: 'mariadb' },
+    env: {
+      DB_CONTAINER: '{db.container}',
+      DB_NETWORK: '{db.network}',
+      DATABASE_URL: 'mysql://{db.user}:{db.password}@{db.container}:3306/{db.name}',
+    },
+  });
+  assert.equal(checkEnv(mariaConfig).level, 'pass');
+
+  const noNetConfig = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mysql', isolateNetwork: false },
+    env: { DB_CONTAINER: '{db.container}', DB_NETWORK: '{db.network}' },
+  });
+  const mysqlProvider = getProvider('mysql');
+  const dryMysql = mysqlProvider.placeholders(
+    { index: 1, projectId: 'ss_abcd1234_1', db: { host: '127.0.0.1', port: 33101 } },
+    mysqlProvider.dryCredentials({ index: 1, projectId: 'ss_abcd1234_1', db: { host: '127.0.0.1', port: 33101 } }, noNetConfig),
+    noNetConfig,
+  );
+  assert.equal(dryMysql['db.container'], 'ss_abcd1234_1_db');
+  assert.equal(dryMysql['db.network'], '');
+
+  const sbConfig = resolveConfig('/repo', {
+    database: { provider: 'supabase' },
+    env: {
+      DB_CONTAINER: '{db.container}',
+      DB_NETWORK: '{db.network}',
+      DATABASE_URL: 'postgresql://postgres:postgres@{db.container}:5432/postgres',
+    },
+  });
+  assert.equal(checkEnv(sbConfig).level, 'pass');
+
+  // Foreign shard container or loopback default port 3306 must still be rejected.
+  const foreignContainer = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DATABASE_URL: 'mysql://u:p@ss_other999_1_db:3306/app' },
+  });
+  assert.equal(checkEnv(foreignContainer).level, 'fail');
+
+  const hostDefaultPort = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DB_HOST: '127.0.0.1', DB_PORT: '3306' },
+  });
+  assert.equal(checkEnv(hostDefaultPort).level, 'fail');
+
+  const splitContainerValid = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DB_HOST: '{db.container}', DB_PORT: '3306' },
+  });
+  assert.equal(checkEnv(splitContainerValid).level, 'pass');
+
+  // H1: query hostaddr=127.0.0.1 override on container URL must be rejected
+  const queryOverrideBypass = resolveConfig('/repo', {
+    database: { provider: 'supabase' },
+    env: { DATABASE_URL: 'postgresql://postgres:postgres@{db.container}:5432/postgres?hostaddr=127.0.0.1' },
+  });
+  assert.equal(checkEnv(queryOverrideBypass).level, 'fail');
+
+  // H2: DB_HOST={db.container} must NOT authorize unrelated family MYSQL_TCP_PORT=3306
+  const crossFamilyBypass = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DB_HOST: '{db.container}', DB_PORT: '3306', MYSQL_TCP_PORT: '3306' },
+  });
+  assert.equal(checkEnv(crossFamilyBypass).level, 'fail');
+
+  // L1: key=value DSN targeting shard container + container port is accepted
+  const kvContainer = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DSN: 'host={db.container};port=3306;database={db.name}' },
+  });
+  assert.equal(checkEnv(kvContainer).level, 'pass');
+});

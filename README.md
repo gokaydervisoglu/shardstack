@@ -230,7 +230,7 @@ export default defineConfig({
 ## Environment Variables & Multi-Layer Safety
 
 Available placeholders in `env`, `migrate`, `seed`, `app.build`, and `app.start`:
-- Generic database: `{db.url}`, `{db.host}`, `{db.port}`, `{db.name}`, `{db.user}`, `{db.password}`, `{db.rootPassword}` (for MySQL/MariaDB)
+- Generic database: `{db.url}`, `{db.host}`, `{db.port}`, `{db.name}`, `{db.user}`, `{db.password}`, `{db.rootPassword}` (for MySQL/MariaDB), `{db.container}`, `{db.network}`
 - Supabase: `{supabase.url}`, `{supabase.dbUrl}`, `{supabase.anonKey}`, `{supabase.serviceRoleKey}`, `{supabase.publishableKey}`, `{supabase.secretKey}`, `{supabase.jwtSecret}`, `{supabase.mailUrl}`
 - Shard & app: `{app.url}`, `{app.port}`, `{port}`, `{buildDir}`, `{shard.index}`, `{shard.total}`, `{run.id}`
 
