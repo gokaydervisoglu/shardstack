@@ -43,10 +43,15 @@ function isContainedIn(childPath, parentPath) {
   return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
 }
 
-function isForbiddenDbAlias(alias, allowHosts = []) {
+function isLoopbackOrIp(alias) {
   const low = String(alias).trim().toLowerCase();
   if (!low || low === 'localhost' || low.endsWith('.localhost') || low === 'broadcasthost') return true;
-  if (IPV4_RE.test(low) || low.includes(':')) return true;
+  return IPV4_RE.test(low) || low.includes(':');
+}
+
+function isForbiddenDbAlias(alias, allowHosts = []) {
+  if (isLoopbackOrIp(alias)) return true;
+  const low = String(alias).trim().toLowerCase();
   const normalizedAllowed = new Set((allowHosts ?? []).map((h) => String(h).trim().toLowerCase().replace(/^\[|\]$/g, '')));
   return normalizedAllowed.has(low);
 }
@@ -173,7 +178,7 @@ export function validateNetworkAndServices(c, rawUser, problems) {
       problems.push(`${p}.port cannot be published when ${p}.network is "internal" (use "both" for a loopback reverse proxy)`);
     }
     if (svc.aliases !== undefined) {
-      if (!Array.isArray(svc.aliases) || svc.aliases.some((a) => typeof a !== 'string' || !ALIAS_RE.test(a) || isForbiddenDbAlias(a, c.safety?.allowHosts))) {
+      if (!Array.isArray(svc.aliases) || svc.aliases.some((a) => typeof a !== 'string' || !ALIAS_RE.test(a) || isLoopbackOrIp(a))) {
         problems.push(`${p}.aliases must be an array of valid non-loopback hostnames`);
       }
     }
