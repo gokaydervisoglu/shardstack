@@ -1,9 +1,12 @@
 // Per-shard internal (air-gapped) Docker network and declarative sidecar services.
-// Every sidecar runs least-privilege (--init, no-new-privileges, --cap-drop ALL), binds any
-// published port strictly to 127.0.0.1, passes env values via child-process env (never CLI argv),
-// and carries ShardStack ownership labels for atomic teardown and crash recovery.
+// Every sidecar runs least-privilege (--init, no-new-privileges, --cap-drop ALL, safe cap allow-list),
+// binds any published port strictly to 127.0.0.1, delivers env via a short-lived 0600 --env-file
+// (never polluting host docker CLI env or CLI argv), enforces repo-bounded volumes, and carries
+// ShardStack ownership labels for atomic teardown and crash recovery.
 import { execFileSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from './env.mjs';
 import { OWN_PROJECT_ID } from './plan.mjs';
@@ -15,14 +18,38 @@ import { ownerId } from './state.mjs';
 export const SERVICE_LABEL = 'dev.shardstack.service';
 export const INTERNAL_NET_LABEL = 'dev.shardstack.internal';
 export const SERVICE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-export const CAP_NAME_RE = /^[A-Z][A-Z0-9_]{1,31}$/;
+export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export const IMAGE_REF_RE = /^[a-z0-9][a-z0-9._/:@-]{0,255}$/i;
 export const ALIAS_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$/;
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+/** Explicit allow-list of non-privileged Linux capabilities a sidecar may request via `capAdd`. */
+export const SAFE_SIDECAR_CAPS = Object.freeze(new Set([
+  'NET_BIND_SERVICE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETGID', 'SETUID', 'KILL', 'AUDIT_WRITE',
+]));
 
 const dockerSync = (args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 const tail = (text, n = 20) => String(text).trim().split('\n').slice(-n).join('\n');
 
 export const internalNetworkOf = (shard) => `${shard.projectId}_int`;
 export const serviceContainerOf = (shard, name) => `${shard.projectId}_svc_${name}`;
+
+function canonical(p) {
+  try { return realpathSync(p); } catch { return path.resolve(p); }
+}
+
+function isContainedIn(childPath, parentPath) {
+  const rel = path.relative(canonical(parentPath), canonical(childPath));
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+function isForbiddenDbAlias(alias, allowHosts = []) {
+  const low = String(alias).trim().toLowerCase();
+  if (!low || low === 'localhost' || low.endsWith('.localhost') || low === 'broadcasthost') return true;
+  if (IPV4_RE.test(low) || low.includes(':')) return true;
+  const normalizedAllowed = new Set((allowHosts ?? []).map((h) => String(h).trim().toLowerCase().replace(/^\[|\]$/g, '')));
+  return normalizedAllowed.has(low);
+}
 
 /** True when the config requires an air-gapped `--internal` Docker network per shard. */
 export function needsInternalNetwork(config) {
@@ -59,6 +86,41 @@ export function servicePortRange(ports, services, maxShards) {
   return [base + 1, base + maxShards * names.length];
 }
 
+/** Parses and validates a volume spec `"hostPath:containerPath[:ro|rw]"` structurally. */
+export function parseVolumeSpec(spec) {
+  if (typeof spec !== 'string' || !spec.includes(':')) throw new Error(`invalid volume spec: ${spec}`);
+  const parts = spec.split(':');
+  let mode = null;
+  if (parts.length >= 3) {
+    const maybeMode = parts.at(-1);
+    if (maybeMode === 'ro' || maybeMode === 'rw') {
+      mode = parts.pop();
+    } else if (!maybeMode.startsWith('/')) {
+      throw new Error(`unsupported volume mount mode "${maybeMode}" (only "ro" and "rw" are allowed)`);
+    }
+  }
+  const containerPath = parts.pop();
+  const hostPath = parts.join(':');
+  if (!hostPath || !containerPath || !containerPath.startsWith('/')) {
+    throw new Error(`volume spec "${spec}" must use "hostPath:/absoluteContainerPath[:ro|rw]"`);
+  }
+  if (/docker\.sock/i.test(hostPath) || /docker\.sock/i.test(containerPath)) {
+    throw new Error(`mounting Docker sockets (${spec}) into a shard sidecar is forbidden`);
+  }
+  return { hostPath, containerPath, mode };
+}
+
+/** Resolves a volume spec relative to `root`, enforcing repository-root containment. */
+export function resolveVolumeMount(spec, root) {
+  const { hostPath, containerPath, mode } = parseVolumeSpec(spec);
+  const resolvedHost = path.resolve(root, hostPath);
+  const canonicalHost = existsSync(resolvedHost) ? realpathSync(resolvedHost) : resolvedHost;
+  if (!isContainedIn(canonicalHost, root)) {
+    throw new Error(`volume host path "${hostPath}" escapes repository root`);
+  }
+  return `${canonicalHost}:${containerPath}${mode ? `:${mode}` : ''}`;
+}
+
 /** Validates `network` and `services` sections of a ShardStack config. */
 export function validateNetworkAndServices(c, rawUser, problems) {
   const net = c.network;
@@ -69,8 +131,10 @@ export function validateNetworkAndServices(c, rawUser, problems) {
       if (net.internal !== undefined && typeof net.internal !== 'boolean') {
         problems.push('network.internal must be a boolean');
       }
-      if (net.dbAlias !== undefined && (typeof net.dbAlias !== 'string' || !ALIAS_RE.test(net.dbAlias))) {
-        problems.push('network.dbAlias must be a valid DNS hostname/alias');
+      if (net.dbAlias !== undefined) {
+        if (typeof net.dbAlias !== 'string' || !ALIAS_RE.test(net.dbAlias) || isForbiddenDbAlias(net.dbAlias, c.safety?.allowHosts)) {
+          problems.push('network.dbAlias must be a non-loopback DNS alias (IP literals and localhost are forbidden)');
+        }
       }
     }
   }
@@ -92,8 +156,8 @@ export function validateNetworkAndServices(c, rawUser, problems) {
       problems.push(`${p} must be an object`);
       continue;
     }
-    if (typeof svc.image !== 'string' || !svc.image.trim()) {
-      problems.push(`${p}.image must be a non-empty string`);
+    if (typeof svc.image !== 'string' || !IMAGE_REF_RE.test(svc.image.trim()) || svc.image.trim().startsWith('-')) {
+      problems.push(`${p}.image must be a valid Docker image reference`);
     }
     if (svc.command !== undefined && (!Array.isArray(svc.command) || svc.command.some((a) => typeof a !== 'string'))) {
       problems.push(`${p}.command must be an array of strings`);
@@ -109,18 +173,29 @@ export function validateNetworkAndServices(c, rawUser, problems) {
       problems.push(`${p}.port cannot be published when ${p}.network is "internal" (use "both" for a loopback reverse proxy)`);
     }
     if (svc.aliases !== undefined) {
-      if (!Array.isArray(svc.aliases) || svc.aliases.some((a) => typeof a !== 'string' || !ALIAS_RE.test(a))) {
-        problems.push(`${p}.aliases must be an array of valid hostnames`);
+      if (!Array.isArray(svc.aliases) || svc.aliases.some((a) => typeof a !== 'string' || !ALIAS_RE.test(a) || isForbiddenDbAlias(a, c.safety?.allowHosts))) {
+        problems.push(`${p}.aliases must be an array of valid non-loopback hostnames`);
       }
     }
     if (svc.env !== undefined) {
-      if (!svc.env || typeof svc.env !== 'object' || Array.isArray(svc.env) || Object.values(svc.env).some((v) => typeof v !== 'string')) {
+      if (!svc.env || typeof svc.env !== 'object' || Array.isArray(svc.env)) {
         problems.push(`${p}.env must map variable names to strings`);
+      } else {
+        for (const [k, v] of Object.entries(svc.env)) {
+          if (!ENV_NAME_RE.test(k)) problems.push(`${p}.env key "${k}" is not a valid environment variable name`);
+          if (typeof v !== 'string') problems.push(`${p}.env.${k} must be a string`);
+          else if (/[\r\n\0]/.test(v)) problems.push(`${p}.env.${k} must not contain newlines or NUL bytes`);
+        }
       }
     }
     if (svc.volumes !== undefined) {
-      if (!Array.isArray(svc.volumes) || svc.volumes.some((v) => typeof v !== 'string' || !v.includes(':'))) {
+      if (!Array.isArray(svc.volumes)) {
         problems.push(`${p}.volumes must be an array of "hostPath:containerPath[:ro|rw]" strings`);
+      } else {
+        for (const vol of svc.volumes) {
+          try { parseVolumeSpec(vol); }
+          catch (err) { problems.push(`${p}.volumes: ${err.message}`); }
+        }
       }
     }
     if (svc.port !== undefined && svc.port !== null) {
@@ -129,8 +204,8 @@ export function validateNetworkAndServices(c, rawUser, problems) {
       }
     }
     if (svc.capAdd !== undefined) {
-      if (!Array.isArray(svc.capAdd) || svc.capAdd.some((cap) => typeof cap !== 'string' || !CAP_NAME_RE.test(cap))) {
-        problems.push(`${p}.capAdd must be an array of Linux capability names (e.g. "NET_BIND_SERVICE")`);
+      if (!Array.isArray(svc.capAdd) || svc.capAdd.some((cap) => typeof cap !== 'string' || !SAFE_SIDECAR_CAPS.has(cap))) {
+        problems.push(`${p}.capAdd may only include allowed capabilities: ${[...SAFE_SIDECAR_CAPS].join(', ')}`);
       }
     }
     if (svc.tmpfs !== undefined) {
@@ -178,34 +253,24 @@ export function servicePlaceholders(shard, config) {
   return out;
 }
 
-/** Resolves a volume spec `"hostPath:containerPath[:mode]"` relative to `root`. */
-export function resolveVolumeMount(spec, root) {
-  const parts = spec.split(':');
-  if (parts.length < 2) throw new Error(`invalid volume spec: ${spec}`);
-  let mode = '';
-  let containerPath;
-  let hostPart;
-  if (parts.length >= 3 && (parts.at(-1) === 'ro' || parts.at(-1) === 'rw')) {
-    mode = `:${parts.pop()}`;
-  }
-  containerPath = parts.pop();
-  hostPart = parts.join(':');
-  const resolvedHost = path.resolve(root, hostPart);
-  const canonicalHost = existsSync(resolvedHost) ? realpathSync(resolvedHost) : resolvedHost;
-  return `${canonicalHost}:${containerPath}${mode}`;
-}
-
 /**
  * Builds the `docker create` + optional `docker network connect` specification for a sidecar.
- * Environment values are returned separately in `envValues` so secrets never appear in CLI argv.
+ * Environment values are delivered via a short-lived `0600` `--env-file` so values never appear
+ * in CLI argv AND can never override host Docker CLI variables (`DOCKER_HOST`, `PATH`, `LD_PRELOAD`).
  */
-export function buildSidecarSpec(name, svc, shard, { root, bridgeNetwork, internalNetwork, envValues = {}, owner = ownerId() }) {
+export function buildSidecarSpec(name, svc, shard, { root, bridgeNetwork, internalNetwork, envFile = null, owner = ownerId() }) {
   if (!OWN_PROJECT_ID.test(shard.projectId)) throw new Error(`refusing to start sidecar with foreign project id: ${shard.projectId}`);
+  const image = String(svc.image ?? '').trim();
+  if (!IMAGE_REF_RE.test(image) || image.startsWith('-')) throw new Error(`invalid sidecar image reference: ${image}`);
   const containerName = serviceContainerOf(shard, name);
   const mode = svc.network ?? 'bridge';
   const primaryNetwork = mode === 'internal' ? internalNetwork : bridgeNetwork;
   const secondaryNetwork = mode === 'both' ? internalNetwork : null;
   if (!primaryNetwork) throw new Error(`sidecar "${name}" requires a Docker network (enable database.isolateNetwork or network.internal)`);
+
+  for (const cap of svc.capAdd ?? []) {
+    if (!SAFE_SIDECAR_CAPS.has(cap)) throw new Error(`disallowed capability "${cap}" on sidecar "${name}"`);
+  }
 
   const args = [
     'create', '--init',
@@ -222,7 +287,6 @@ export function buildSidecarSpec(name, svc, shard, { root, bridgeNetwork, intern
     '--network', primaryNetwork,
   ];
 
-  // Attach DNS aliases on the primary network (for 'both', aliases also apply on the internal network below).
   const aliases = [...new Set([name, ...(svc.aliases ?? [])])];
   if (mode !== 'both') {
     for (const alias of aliases) args.push('--network-alias', alias);
@@ -234,41 +298,76 @@ export function buildSidecarSpec(name, svc, shard, { root, bridgeNetwork, intern
   }
   for (const tmp of svc.tmpfs ?? []) args.push('--tmpfs', tmp);
   for (const vol of svc.volumes ?? []) args.push('-v', resolveVolumeMount(vol, root));
-  for (const key of Object.keys(envValues)) args.push('-e', key);
+  if (envFile) args.push('--env-file', envFile);
 
-  args.push(svc.image);
+  args.push(image);
   if (Array.isArray(svc.command) && svc.command.length) args.push(...svc.command);
 
   const connectArgs = secondaryNetwork
     ? ['network', 'connect', ...aliases.flatMap((alias) => ['--alias', alias]), secondaryNetwork, containerName]
     : null;
 
-  return { containerName, mode, primaryNetwork, secondaryNetwork, hostPort, containerPort: svc.port ?? null, args, connectArgs, envValues };
+  return { containerName, mode, primaryNetwork, secondaryNetwork, hostPort, containerPort: svc.port ?? null, args, connectArgs };
 }
 
-/** Verifies runtime container security, strict 127.0.0.1 port publishing, and internal-only isolation. */
-export function verifySidecarBinding(inspectObj, spec, shard, { owner = ownerId() } = {}) {
+/**
+ * Verifies container security settings (no privileged mode, CapDrop ALL, allowed CapAdd,
+ * no-new-privileges), exact network membership, actual `Internal: true` property of the internal
+ * network, and strict `127.0.0.1:<hostPort>` port publishing.
+ */
+export function verifySidecarBinding(inspectObj, spec, shard, { owner = ownerId(), requireRunning = true, internalNetworkInspect = null } = {}) {
   const labels = inspectObj?.Config?.Labels ?? {};
   if (labels[MANAGED_LABEL] !== 'true' || labels[OWNER_LABEL] !== owner || labels[PROJECT_LABEL] !== shard.projectId) {
     throw new Error(`sidecar ${spec.containerName} has unexpected ownership labels`);
   }
-  if (inspectObj?.State?.Running !== true) {
+  if (requireRunning && inspectObj?.State?.Running !== true) {
     throw new Error(`sidecar ${spec.containerName} is not running`);
   }
-  const secOpts = inspectObj?.HostConfig?.SecurityOpt ?? [];
+  const hostCfg = inspectObj?.HostConfig ?? {};
+  if (hostCfg.Privileged === true) {
+    throw new Error(`sidecar ${spec.containerName} must not run in privileged mode`);
+  }
+  const secOpts = hostCfg.SecurityOpt ?? [];
   if (!secOpts.some((opt) => String(opt).includes('no-new-privileges'))) {
     throw new Error(`sidecar ${spec.containerName} is missing no-new-privileges`);
   }
-  const nets = Object.keys(inspectObj?.NetworkSettings?.Networks ?? {});
-  if (spec.mode === 'internal' && (nets.length !== 1 || nets[0] !== spec.primaryNetwork)) {
-    throw new Error(`internal sidecar ${spec.containerName} must be attached only to ${spec.primaryNetwork} (got: ${nets.join(', ')})`);
+  const capDrop = hostCfg.CapDrop ?? [];
+  if (!capDrop.some((c) => String(c).toUpperCase() === 'ALL')) {
+    throw new Error(`sidecar ${spec.containerName} must drop ALL capabilities`);
   }
-  const ports = inspectObj?.NetworkSettings?.Ports ?? {};
-  for (const [containerPort, entries] of Object.entries(ports)) {
-    if (!Array.isArray(entries) || !entries.length) continue;
-    for (const b of entries) {
-      if (!spec.hostPort || containerPort !== `${spec.containerPort}/tcp` || b?.HostIp !== '127.0.0.1' || String(b?.HostPort) !== String(spec.hostPort)) {
-        throw new Error(`unsafe port binding on sidecar ${spec.containerName} (${containerPort}): got ${b?.HostIp ?? ''}:${b?.HostPort ?? ''}`);
+  for (const cap of hostCfg.CapAdd ?? []) {
+    if (!SAFE_SIDECAR_CAPS.has(String(cap).toUpperCase())) {
+      throw new Error(`sidecar ${spec.containerName} has disallowed capability ${cap}`);
+    }
+  }
+
+  const nets = Object.keys(inspectObj?.NetworkSettings?.Networks ?? {});
+  const expectedNets = spec.mode === 'both'
+    ? [spec.primaryNetwork, spec.secondaryNetwork].filter(Boolean).sort()
+    : [spec.primaryNetwork];
+  const actualNets = [...nets].sort();
+  if (actualNets.length !== expectedNets.length || actualNets.some((n, i) => n !== expectedNets[i])) {
+    throw new Error(`sidecar ${spec.containerName} networks mismatch: expected [${expectedNets.join(', ')}], got [${actualNets.join(', ')}]`);
+  }
+  if ((spec.mode === 'internal' || spec.mode === 'both') && internalNetworkInspect && internalNetworkInspect.Internal !== true) {
+    throw new Error(`network ${internalNetworkInspect.Name ?? spec.secondaryNetwork ?? spec.primaryNetwork} is not an internal air-gapped Docker network`);
+  }
+
+  if (requireRunning) {
+    const ports = inspectObj?.NetworkSettings?.Ports ?? {};
+    const expectedKey = spec.hostPort ? `${spec.containerPort}/tcp` : null;
+    if (expectedKey) {
+      const bindings = ports[expectedKey];
+      if (!Array.isArray(bindings) || !bindings.length) {
+        throw new Error(`sidecar ${spec.containerName} is missing expected loopback binding for ${expectedKey}`);
+      }
+    }
+    for (const [containerPort, entries] of Object.entries(ports)) {
+      if (!Array.isArray(entries) || !entries.length) continue;
+      for (const b of entries) {
+        if (!expectedKey || containerPort !== expectedKey || b?.HostIp !== '127.0.0.1' || String(b?.HostPort) !== String(spec.hostPort)) {
+          throw new Error(`unsafe port binding on sidecar ${spec.containerName} (${containerPort}): got ${b?.HostIp ?? ''}:${b?.HostPort ?? ''}`);
+        }
       }
     }
   }
@@ -309,6 +408,21 @@ async function waitForSidecarReady(spec, ready, { env, isAborted, secrets = [] }
   throw new Error(`sidecar ${spec.containerName} did not become ready within ${timeoutSec}s (${last}):\n${redactSecrets(tail(logs.err || logs.out, 15), secrets)}`);
 }
 
+function writeTempEnvFile(envValues) {
+  const keys = Object.keys(envValues ?? {});
+  if (!keys.length) return null;
+  const lines = [];
+  for (const k of keys) {
+    if (!ENV_NAME_RE.test(k)) throw new Error(`invalid sidecar env name: ${k}`);
+    const v = String(envValues[k]);
+    if (/[\r\n\0]/.test(v)) throw new Error(`sidecar env value for ${k} must not contain newlines or NUL bytes`);
+    lines.push(`${k}=${v}`);
+  }
+  const file = path.join(os.tmpdir(), `shardstack-env-${process.pid}-${randomBytes(6).toString('hex')}.env`);
+  writeFileSync(file, `${lines.join('\n')}\n`, { mode: 0o600 });
+  return file;
+}
+
 /** Creates the optional `--internal` shard network, attaches the shard DB container, and starts all configured sidecars. */
 export async function startShardServices(shard, { config, values, fill, fillEnv, env, isAborted, secrets = [] }) {
   const internalNeeded = needsInternalNetwork(config);
@@ -320,6 +434,7 @@ export async function startShardServices(shard, { config, values, fill, fillEnv,
   const bridgeNet = values['db.network'] || null;
   const dbContainer = values['db.container'] || null;
   const dbAlias = config.network?.dbAlias || 'db';
+  let internalNetworkInspect = null;
 
   try {
     if (internalNet) {
@@ -333,6 +448,13 @@ export async function startShardServices(shard, { config, values, fill, fillEnv,
         internalNet,
       ], { env, timeoutMs: 20000 });
       if (created.code !== 0) throw new Error(`docker network create (${internalNet}) failed: ${tail(created.err || created.out, 5)}`);
+
+      const netCheck = await run('docker', ['network', 'inspect', internalNet], { env, timeoutMs: 10000 });
+      if (netCheck.code !== 0) throw new Error(`docker network inspect (${internalNet}) failed`);
+      internalNetworkInspect = JSON.parse(netCheck.out)[0];
+      if (internalNetworkInspect?.Internal !== true) {
+        throw new Error(`created network ${internalNet} does not have Internal=true`);
+      }
 
       if (dbContainer) {
         const connected = await run('docker', ['network', 'connect', '--alias', dbAlias, internalNet, dbContainer], { env, timeoutMs: 20000 });
@@ -351,40 +473,54 @@ export async function startShardServices(shard, { config, values, fill, fillEnv,
         volumes: Array.isArray(svc.volumes) ? svc.volumes.map((v) => fill(v, values)) : undefined,
       };
       const envValues = svc.env ? fillEnv(svc.env, values) : {};
-      const spec = buildSidecarSpec(name, filledService, shard, {
-        root: config.root,
-        bridgeNetwork: bridgeNet,
-        internalNetwork: internalNet,
-        envValues,
-        owner,
-      });
+      const envFile = writeTempEnvFile(envValues);
+      let spec;
+      try {
+        spec = buildSidecarSpec(name, filledService, shard, {
+          root: config.root,
+          bridgeNetwork: bridgeNet,
+          internalNetwork: internalNet,
+          envFile,
+          owner,
+        });
 
-      const created = await run('docker', spec.args, { env: { ...env, ...spec.envValues }, timeoutMs: 5 * 60000 });
-      if (created.code !== 0) throw new Error(`docker create sidecar "${name}" (${svc.image}) failed: ${tail(created.err || created.out, 10)}`);
+        const created = await run('docker', spec.args, { env, timeoutMs: 5 * 60000 });
+        if (created.code !== 0) throw new Error(`docker create sidecar "${name}" (${svc.image}) failed: ${redactSecrets(tail(created.err || created.out, 10), secrets)}`);
+      } finally {
+        if (envFile) rmSync(envFile, { force: true });
+      }
 
       if (spec.connectArgs) {
         const connected = await run('docker', spec.connectArgs, { env, timeoutMs: 20000 });
         if (connected.code !== 0) throw new Error(`docker network connect sidecar "${name}" failed: ${tail(connected.err || connected.out, 5)}`);
       }
 
-      const started = await run('docker', ['start', spec.containerName], { env, timeoutMs: 30000 });
-      if (started.code !== 0) throw new Error(`docker start sidecar "${name}" failed: ${tail(started.err || started.out, 10)}`);
+      // Verify effective security settings and network attachments BEFORE starting the container.
+      const preInspect = await run('docker', ['inspect', spec.containerName], { env, timeoutMs: 10000 });
+      if (preInspect.code !== 0) throw new Error(`docker inspect sidecar "${name}" failed: ${tail(preInspect.err || preInspect.out, 5)}`);
+      verifySidecarBinding(JSON.parse(preInspect.out)[0], spec, shard, { owner, requireRunning: false, internalNetworkInspect });
 
-      const inspected = await run('docker', ['inspect', spec.containerName], { env, timeoutMs: 10000 });
-      if (inspected.code !== 0) throw new Error(`docker inspect sidecar "${name}" failed: ${tail(inspected.err || inspected.out, 5)}`);
-      verifySidecarBinding(JSON.parse(inspected.out)[0], spec, shard, { owner });
+      const started = await run('docker', ['start', spec.containerName], { env, timeoutMs: 30000 });
+      if (started.code !== 0) throw new Error(`docker start sidecar "${name}" failed: ${redactSecrets(tail(started.err || started.out, 10), secrets)}`);
+
+      const postInspect = await run('docker', ['inspect', spec.containerName], { env, timeoutMs: 10000 });
+      if (postInspect.code !== 0) throw new Error(`docker inspect sidecar "${name}" failed: ${tail(postInspect.err || postInspect.out, 5)}`);
+      verifySidecarBinding(JSON.parse(postInspect.out)[0], spec, shard, { owner, requireRunning: true, internalNetworkInspect });
 
       await waitForSidecarReady(spec, svc.ready ?? null, { env, isAborted, secrets });
     }
   } catch (error) {
     stopShardServices(shard, owner);
-    throw error;
+    throw new Error(redactSecrets(error.message, secrets));
   }
 }
 
-/** Removes all sidecar containers and internal networks created for one shard. */
+/** Removes all sidecar containers and internal networks created for one shard; returns any real errors. */
 export function stopShardServices(shard, owner = ownerId()) {
-  if (!OWN_PROJECT_ID.test(shard.projectId)) return;
+  const errors = [];
+  if (!OWN_PROJECT_ID.test(shard.projectId)) return errors;
+  const ignoreNotFound = (msg) => /not found|no such/i.test(msg);
+
   const svcFilters = [
     '--filter', `label=${MANAGED_LABEL}=true`,
     '--filter', `label=${OWNER_LABEL}=${owner}`,
@@ -393,8 +529,16 @@ export function stopShardServices(shard, owner = ownerId()) {
   ];
   try {
     const ids = dockerSync(['ps', '-aq', ...svcFilters]).split(/\s+/).filter(Boolean);
-    if (ids.length) dockerSync(['rm', '-f', '-v', ...ids]);
-  } catch { /* best-effort */ }
+    for (const id of ids) {
+      try { dockerSync(['rm', '-f', '-v', id]); }
+      catch (error) {
+        const msg = tail(error.stderr ?? error.message, 2);
+        if (!ignoreNotFound(msg)) errors.push(`sidecar rm ${id}: ${msg}`);
+      }
+    }
+  } catch (error) {
+    errors.push(`sidecar ps: ${tail(error.stderr ?? error.message, 2)}`);
+  }
 
   const intNet = internalNetworkOf(shard);
   try {
@@ -406,14 +550,34 @@ export function stopShardServices(shard, owner = ownerId()) {
       '--filter', `label=${INTERNAL_NET_LABEL}=true`,
     ]).split(/\s+/).filter(Boolean);
     if (nets.length) {
-      // Disconnect any attached containers (e.g. shard DB) before removing the internal network.
       try {
         const info = JSON.parse(dockerSync(['network', 'inspect', intNet]))[0];
         for (const cid of Object.keys(info?.Containers ?? {})) {
-          try { dockerSync(['network', 'disconnect', '-f', intNet, cid]); } catch { /* ignore */ }
+          // Only disconnect containers owned by this exact shard project.
+          try {
+            const c = JSON.parse(dockerSync(['inspect', cid]))[0];
+            const labels = c?.Config?.Labels ?? {};
+            const ownedByShard = labels[PROJECT_LABEL] === shard.projectId || labels['com.supabase.cli.project'] === shard.projectId;
+            if (ownedByShard) dockerSync(['network', 'disconnect', '-f', intNet, cid]);
+          } catch (error) {
+            const msg = tail(error.stderr ?? error.message, 2);
+            if (!ignoreNotFound(msg)) errors.push(`network disconnect ${cid}: ${msg}`);
+          }
         }
-      } catch { /* ignore */ }
-      dockerSync(['network', 'rm', ...nets]);
+      } catch (error) {
+        const msg = tail(error.stderr ?? error.message, 2);
+        if (!ignoreNotFound(msg)) errors.push(`network inspect ${intNet}: ${msg}`);
+      }
+      for (const n of nets) {
+        try { dockerSync(['network', 'rm', n]); }
+        catch (error) {
+          const msg = tail(error.stderr ?? error.message, 2);
+          if (!ignoreNotFound(msg)) errors.push(`network rm ${n}: ${msg}`);
+        }
+      }
     }
-  } catch { /* best-effort */ }
+  } catch (error) {
+    errors.push(`internal network ls: ${tail(error.stderr ?? error.message, 2)}`);
+  }
+  return errors;
 }

@@ -117,8 +117,9 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     await Promise.all([...children].map((c) => stopTree(c, { graceMs: 5000 })));
     await Promise.all([...stacks].map(async ({ shard, workdir }) => {
       try {
-        stopShardServices(shard);
+        const svcErrors = stopShardServices(shard);
         await provider.remove(shard, { workdir, env: env0 });
+        if (svcErrors.length) throw new Error(svcErrors.join('; '));
       } catch (error) { say(yellow(`  shard ${shard.index}: cleanup incomplete (${redactSecrets(error.message)}); "npx shardstack clean" removes the rest`)); }
     }));
     if (config.app.build !== null) removeBuilds(appDir, runId);
