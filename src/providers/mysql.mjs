@@ -259,8 +259,8 @@ export function removeStaleMysql({ containers, volumes, networks, errors: discov
     }
   };
   return {
-    containers: containers.length && attempt(['rm', '-f', '-v', ...containers]) ? containers.length : 0,
-    volumes: volumes.length && attempt(['volume', 'rm', '-f', ...volumes]) ? volumes.length : 0,
+    containers: containers.filter((id) => attempt(['rm', '-f', '-v', id])).length,
+    volumes: volumes.filter((v) => attempt(['volume', 'rm', '-f', v])).length,
     networks: networks.filter((n) => attempt(['network', 'rm', n])).length,
     errors,
   };

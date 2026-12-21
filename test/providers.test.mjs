@@ -227,9 +227,7 @@ test('deduplicateStale and removeAllStale never remove overlapping resources twi
   assert.equal(removed.volumes, 1);
   assert.equal(removed.networks, 2);
   assert.deepEqual(removed.errors, ['warn-1']);
-  assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0].networks, ['ss_abcd1234_1_net']);
-  assert.deepEqual(calls[1].networks, ['ss_abcd1234_1_int']);
-  assert.deepEqual(calls[1].containers, ['c2']);
-  assert.deepEqual(calls[1].volumes, []);
+  // 3-phase ordering across all providers: all containers -> all volumes -> all networks
+  const kinds = calls.map((c) => `${c.provider}:${c.containers.length ? 'c' : c.volumes.length ? 'v' : 'n'}`);
+  assert.deepEqual(kinds, ['supabase:c', 'mariadb:c', 'supabase:v', 'supabase:n', 'mariadb:n']);
 });

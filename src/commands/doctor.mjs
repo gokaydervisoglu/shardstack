@@ -28,9 +28,13 @@ export async function doctorCommand({ root }) {
   checks.push(...(await checkResources(config, root)).checks);
   const stale = findAllStale(liveRunIds());
   const leftovers = stale.containers.length + stale.networks.length + stale.volumes.length;
-  checks.push(leftovers
-    ? { name: 'Leftovers', level: 'warn', detail: `${stale.containers.length} containers, ${stale.volumes.length} volumes, ${stale.networks.length} networks of earlier runs`, fix: 'npx shardstack clean' }
-    : { name: 'Leftovers', level: 'pass', detail: 'none' });
+  if (stale.errors?.length) {
+    checks.push({ name: 'Leftovers', level: 'warn', detail: stale.errors.join('; '), fix: 'check Docker access and run "npx shardstack clean"' });
+  } else {
+    checks.push(leftovers
+      ? { name: 'Leftovers', level: 'warn', detail: `${stale.containers.length} containers, ${stale.volumes.length} volumes, ${stale.networks.length} networks of earlier runs`, fix: 'npx shardstack clean' }
+      : { name: 'Leftovers', level: 'pass', detail: 'none' });
+  }
   return report(checks);
 }
 

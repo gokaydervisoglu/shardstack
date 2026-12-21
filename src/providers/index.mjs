@@ -77,17 +77,34 @@ export function findAllStale(liveRunIds) {
   return deduplicateStale(entries);
 }
 
-/** Removes stale resources found by findAllStale(), returning counts and any errors. */
+/**
+ * Removes stale resources found by findAllStale() in three global phases across all providers:
+ * 1. containers, 2. volumes, 3. networks.
+ * Removing all containers across every provider before any network ensures cross-provider sidecars
+ * (e.g. a managed sidecar on a Supabase bridge network) never block network removal in one pass.
+ */
 export function removeAllStale(found) {
   let containers = 0;
   let volumes = 0;
   let networks = 0;
   const errors = [...(found.errors ?? [])];
-  for (const { provider, stale } of found.perProvider ?? []) {
-    if (!stale.containers.length && !stale.volumes.length && !stale.networks.length) continue;
-    const r = provider.removeStale({ ...stale, errors: [] });
+  const entries = found.perProvider ?? [];
+
+  for (const { provider, stale } of entries) {
+    if (!stale.containers.length) continue;
+    const r = provider.removeStale({ containers: stale.containers, volumes: [], networks: [], errors: [] });
     containers += r.containers;
+    if (r.errors?.length) errors.push(...r.errors);
+  }
+  for (const { provider, stale } of entries) {
+    if (!stale.volumes.length) continue;
+    const r = provider.removeStale({ containers: [], volumes: stale.volumes, networks: [], errors: [] });
     volumes += r.volumes;
+    if (r.errors?.length) errors.push(...r.errors);
+  }
+  for (const { provider, stale } of entries) {
+    if (!stale.networks.length) continue;
+    const r = provider.removeStale({ containers: [], volumes: [], networks: stale.networks, errors: [] });
     networks += r.networks;
     if (r.errors?.length) errors.push(...r.errors);
   }

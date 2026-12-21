@@ -257,7 +257,11 @@ export async function removeStack(shard, { workdir, env }) {
  * @param {Set<string>} liveRunIds
  */
 export function findStale(liveRunIds) {
-  const lines = (args) => { try { return docker(args).split('\n').map((l) => l.trim()).filter(Boolean); } catch { return []; } };
+  const errors = [];
+  const lines = (args) => {
+    try { return docker(args).split('\n').map((l) => l.trim()).filter(Boolean); }
+    catch (error) { errors.push(`docker ${args[0]} failed: ${tail(error.stderr ?? error.message, 2)}`); return []; }
+  };
   const stale = (projectId) => OWN_PROJECT_ID.test(projectId) && !liveRunIds.has(runIdOfProject(projectId));
   const containers = lines(['ps', '-a', '--filter', `label=${PROJECT_LABEL}`, '--format', `{{.ID}}\t{{.Label "${PROJECT_LABEL}"}}`])
     .map((l) => l.split('\t')).filter(([, project]) => stale(project)).map(([id]) => id);
@@ -267,12 +271,12 @@ export function findStale(liveRunIds) {
     .map((l) => l.split('\t'))
     .filter(([name, provider]) => (!provider || provider === 'supabase') && stale(name.replace(/_net$/, '')))
     .map(([name]) => name);
-  return { containers, volumes, networks };
+  return { containers, volumes, networks, errors };
 }
 
-/** Removes what findStale() returned; returns the counts removed. */
-export function removeStale({ containers, volumes, networks }) {
-  const errors = [];
+/** Removes what findStale() returned resource-by-resource; returns counts removed and any errors. */
+export function removeStale({ containers, volumes, networks, errors: discoveryErrors = [] }) {
+  const errors = [...discoveryErrors];
   const attempt = (args) => {
     try { docker(args); return true; }
     catch (error) {
@@ -282,8 +286,8 @@ export function removeStale({ containers, volumes, networks }) {
     }
   };
   return {
-    containers: containers.length && attempt(['rm', '-f', ...containers]) ? containers.length : 0,
-    volumes: volumes.length && attempt(['volume', 'rm', '-f', ...volumes]) ? volumes.length : 0,
+    containers: containers.filter((id) => attempt(['rm', '-f', id])).length,
+    volumes: volumes.filter((v) => attempt(['volume', 'rm', '-f', v])).length,
     networks: networks.filter((n) => attempt(['network', 'rm', n])).length,
     errors,
   };
