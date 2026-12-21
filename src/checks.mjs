@@ -125,7 +125,10 @@ export function checkEnv(config, parentEnv = process.env) {
   } catch (error) {
     return fail('Shard env', error.message, 'fix the placeholder in the shardstack config');
   }
-  const shardContext = { dbPorts: provider.allowedDbPorts(dryShard) };
+  const shardContext = {
+    dbPorts: provider.allowedDbPorts(dryShard),
+    dbContainers: provider.shardDbContainers?.(dryShard) ?? [],
+  };
   const effectiveEnv = { ...userPassEnvValues(parentEnv, config.safety.passEnv, filled), ...filled };
   const scanDirs = [config.root, config.paths.app, path.dirname(config.paths.playwrightConfig)];
   const problems = [

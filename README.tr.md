@@ -230,7 +230,7 @@ export default defineConfig({
 ## Environment Değişkenleri ve Çok Katmanlı Güvenlik
 
 `env`, `migrate`, `seed`, `app.build` ve `app.start` alanlarında kullanılabilen placeholder'lar:
-- Genel veritabanı: `{db.url}`, `{db.host}`, `{db.port}`, `{db.name}`, `{db.user}`, `{db.password}`, `{db.rootPassword}` (MySQL/MariaDB için)
+- Genel veritabanı: `{db.url}`, `{db.host}`, `{db.port}`, `{db.name}`, `{db.user}`, `{db.password}`, `{db.rootPassword}` (MySQL/MariaDB için), `{db.container}`, `{db.network}`
 - Supabase: `{supabase.url}`, `{supabase.dbUrl}`, `{supabase.anonKey}`, `{supabase.serviceRoleKey}`, `{supabase.publishableKey}`, `{supabase.secretKey}`, `{supabase.jwtSecret}`, `{supabase.mailUrl}`
 - Shard ve uygulama: `{app.url}`, `{app.port}`, `{port}`, `{buildDir}`, `{shard.index}`, `{shard.total}`, `{run.id}`
 

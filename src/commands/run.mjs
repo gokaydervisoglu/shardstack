@@ -179,9 +179,12 @@ async function runShard({ config, provider, pwSearchDirs, env0, runId, runDir, t
     await step('database up', () => provider.start(shard, { config, workdir, env: env0, isAborted }));
     const creds = await provider.credentials(shard, { config, workdir, env: env0 });
     shardSecrets = [creds.password, creds.rootPassword, creds.serviceRoleKey, creds.secretKey, creds.jwtSecret].filter(Boolean);
-    const values = placeholders(shard, creds, { runId, total }, provider);
+    const values = placeholders(shard, creds, { runId, total }, provider, config);
     const shardEnv = fillEnv(config.env, values);
-    const shardContext = { dbPorts: provider.allowedDbPorts(shard) };
+    const shardContext = {
+      dbPorts: provider.allowedDbPorts(shard),
+      dbContainers: provider.shardDbContainers?.(shard) ?? [],
+    };
     const effectiveEnv = { ...userPassEnvValues(env0, config.safety.passEnv, shardEnv), ...shardEnv };
     const preCommands = {
       migrate: config.migrate ? fill(config.migrate, values) : null,

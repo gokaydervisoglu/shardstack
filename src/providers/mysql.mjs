@@ -38,8 +38,8 @@ const activeCredentials = new Map();
 
 const dockerSync = (args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 const tail = (text, n = 20) => String(text).trim().split('\n').slice(-n).join('\n');
-const containerOf = (shard) => `${shard.projectId}_db`;
-const networkOf = (shard) => `${shard.projectId}_net`;
+export const containerOf = (shard) => `${shard.projectId}_db`;
+export const networkOf = (shard) => `${shard.projectId}_net`;
 
 /** Generates URL- and shell-safe high-entropy credentials for one shard. */
 export function generateCredentials(shard, dbConfig) {
@@ -50,7 +50,9 @@ export function generateCredentials(shard, dbConfig) {
   const database = dbConfig.database;
   const user = dbConfig.user;
   const url = `mysql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:${port}/${encodeURIComponent(database)}`;
-  return { host, port, database, user, password, rootPassword, url };
+  const container = containerOf(shard);
+  const network = dbConfig.isolateNetwork ? networkOf(shard) : '';
+  return { host, port, database, user, password, rootPassword, url, container, network };
 }
 
 /** Minimal Linux capabilities required by official MariaDB/MySQL entrypoints to initialize and drop to mysql user. */
@@ -350,6 +352,10 @@ export function createMysqlProvider(dialect) {
       return [shard.db.port];
     },
 
+    shardDbContainers(shard) {
+      return [{ host: containerOf(shard), ports: [3306] }];
+    },
+
     async checkTools(env, _cwd, config) {
       // Docker itself is checked globally; check whether the configured image is already cached locally.
       const image = config?.database?.image ?? info.defaultImage;
@@ -374,6 +380,7 @@ export function createMysqlProvider(dialect) {
       const database = config?.database?.database ?? 'shardstack';
       const user = config?.database?.user ?? 'shardstack';
       const port = shard.db.port;
+      const isolateNetwork = config?.database?.isolateNetwork ?? true;
       return {
         host: '127.0.0.1',
         port,
@@ -382,10 +389,13 @@ export function createMysqlProvider(dialect) {
         password: 'shardstack-dry-run',
         rootPassword: 'shardstack-dry-run-root',
         url: `mysql://${user}:shardstack-dry-run@127.0.0.1:${port}/${database}`,
+        container: containerOf(shard),
+        network: isolateNetwork ? networkOf(shard) : '',
       };
     },
 
-    placeholders(_shard, creds) {
+    placeholders(shard, creds, config = null) {
+      const isolateNetwork = config?.database?.isolateNetwork ?? true;
       return {
         'db.url': creds.url,
         'db.host': creds.host,
@@ -394,6 +404,8 @@ export function createMysqlProvider(dialect) {
         'db.user': creds.user,
         'db.password': creds.password,
         'db.rootPassword': creds.rootPassword,
+        'db.container': creds.container ?? containerOf(shard),
+        'db.network': creds.network ?? (isolateNetwork ? networkOf(shard) : ''),
       };
     },
 

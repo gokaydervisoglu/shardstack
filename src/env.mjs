@@ -32,7 +32,7 @@ export function userPassEnvValues(parent, passEnv = [], shadowed = {}) {
  * Values a shard's env templates can use.
  * When `provider` is omitted, defaults to the Supabase placeholder shape for backwards compatibility.
  */
-export function placeholders(shard, stack, run, provider = null) {
+export function placeholders(shard, stack, run, provider = null, config = null) {
   const app = `http://127.0.0.1:${shard.web}`;
   const base = {
     'app.url': app,
@@ -42,7 +42,7 @@ export function placeholders(shard, stack, run, provider = null) {
     'shard.total': String(run.total),
     'run.id': run.runId,
   };
-  if (provider) return { ...base, ...provider.placeholders(shard, stack) };
+  if (provider) return { ...base, ...provider.placeholders(shard, stack, config) };
   return {
     ...base,
     'supabase.url': stack.url, 'supabase.dbUrl': stack.dbUrl, 'supabase.anonKey': stack.anonKey,
@@ -51,6 +51,8 @@ export function placeholders(shard, stack, run, provider = null) {
     'db.url': stack.dbUrl,
     'db.host': '127.0.0.1',
     'db.port': String(shard.supabase?.db ?? shard.db?.port ?? ''),
+    'db.container': shard.projectId ? `supabase_db_${shard.projectId}` : '',
+    'db.network': shard.projectId ? `${shard.projectId}_net` : '',
   };
 }
 
@@ -135,7 +137,7 @@ function authorityOf(uri) {
 }
 
 /** Parses Go/MySQL-style `@tcp(host:port)` and `@unix(path)` network specs. */
-function inspectDsnNetworkSpecs(name, text, allowed, dbPorts, problems) {
+function inspectDsnNetworkSpecs(name, text, allowed, dbPorts, containerTargets, problems) {
   for (const m of text.matchAll(/@unix\(([^)]*)\)/gi)) {
     problems.push(`${name} uses a Unix socket (@unix(${m[1] ? '...' : ''})), which bypasses shard port isolation`);
   }
@@ -154,6 +156,13 @@ function inspectDsnNetworkSpecs(name, text, allowed, dbPorts, problems) {
     }
     const host = normalizeHost(match[1]);
     const port = Number(match[2]);
+    const containerPorts = containerTargets.get(host);
+    if (containerPorts) {
+      if (!containerPorts.has(port)) {
+        problems.push(`${name} targets port ${port} on shard container ${host}, expected ${[...containerPorts].join(', ')}`);
+      }
+      continue;
+    }
     if (!allowed.has(host)) problems.push(`${name} points to ${host}, which is not in safety.allowHosts`);
     if (dbPorts && !dbPorts.has(port)) {
       problems.push(`${name} targets port ${port}, which is not this shard's allocated database port (${[...dbPorts].join(', ')})`);
@@ -208,6 +217,10 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
   const value = String(rawValue);
   const trimmed = value.trim();
   const dbPorts = shardContext?.dbPorts ? new Set(shardContext.dbPorts) : null;
+  const containerTargets = new Map();
+  for (const entry of shardContext?.dbContainers ?? []) {
+    if (entry?.host) containerTargets.set(normalizeHost(entry.host), new Set(entry.ports ?? []));
+  }
 
   // 1. Structural URI parsing (handles IPv6, jdbc:, auth, query params, multi-host, ports).
   const tokens = extractUriTokens(value);
@@ -228,12 +241,14 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
     }
     const isDb = DB_URI_SCHEMES.has(url.protocol);
     const host = normalizeHost(url.hostname);
+    const containerPorts = isDb ? containerTargets.get(host) : null;
     if (!host) {
       if (isDb) problems.push(`${name} has no host (would connect via a local Unix socket)`);
-    } else if (!allowed.has(host)) {
+    } else if (!containerPorts && !allowed.has(host)) {
       problems.push(`${name} points to ${host}, which is not in safety.allowHosts`);
     }
     if (isDb) {
+      const expectedPorts = containerPorts ?? dbPorts;
       for (const [k, v] of url.searchParams.entries()) {
         const lk = k.toLowerCase();
         if (SOCKET_QUERY_KEYS.has(lk) && v) {
@@ -246,26 +261,26 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
             problems.push(`${name} sets query parameter "${k}" to multiple hosts`);
           } else {
             const qHost = normalizeHost(v);
-            if (!allowed.has(qHost)) problems.push(`${name} query parameter "${k}" points to ${qHost}, which is not in safety.allowHosts`);
+            if (!containerTargets.has(qHost) && !allowed.has(qHost)) problems.push(`${name} query parameter "${k}" points to ${qHost}, which is not in safety.allowHosts`);
           }
         }
-        if (lk === 'port' && v && dbPorts) {
+        if (lk === 'port' && v && expectedPorts) {
           const qp = Number(v);
-          if (!Number.isInteger(qp) || !dbPorts.has(qp)) {
-            problems.push(`${name} query parameter "port" targets ${v}, which is not this shard's allocated database port (${[...dbPorts].join(', ')})`);
+          if (!Number.isInteger(qp) || !expectedPorts.has(qp)) {
+            problems.push(`${name} query parameter "port" targets ${v}, which is not this shard's allocated database port (${[...expectedPorts].join(', ')})`);
           }
         }
         if (lk === 'service' && v) {
           problems.push(`${name} sets query parameter "service", which cannot be verified as local`);
         }
       }
-      if (dbPorts) {
+      if (expectedPorts) {
         if (!url.port) {
           problems.push(`${name} omits an explicit port and would fall back to the default database port; use {db.url} or {db.port}`);
         } else {
           const port = Number(url.port);
-          if (!dbPorts.has(port)) {
-            problems.push(`${name} targets port ${port}, which is not this shard's allocated database port (${[...dbPorts].join(', ')})`);
+          if (!expectedPorts.has(port)) {
+            problems.push(`${name} targets port ${port}, which is not this shard's allocated database port (${[...expectedPorts].join(', ')})`);
           }
         }
       }
@@ -278,7 +293,7 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
   }
 
   // 2. Non-URL DSN formats (@tcp, @unix, key=value).
-  inspectDsnNetworkSpecs(name, value, allowed, dbPorts, problems);
+  inspectDsnNetworkSpecs(name, value, allowed, dbPorts, containerTargets, problems);
   inspectKeyValueDsn(name, value, allowed, dbPorts, problems);
 
   // 3. Split database host / port / socket / service-profile variables (non-URI).
@@ -294,11 +309,13 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
         problems.push(`${name} lists multiple database hosts`);
       } else {
         const host = normalizeHost(trimmed);
-        if (!allowed.has(host)) problems.push(`${name} points to ${host}, which is not in safety.allowHosts`);
+        if (!containerTargets.has(host) && !allowed.has(host)) problems.push(`${name} points to ${host}, which is not in safety.allowHosts`);
       }
     } else if (DB_PORT_VAR.test(name) && dbPorts) {
       const port = Number(trimmed);
-      if (!Number.isInteger(port) || !dbPorts.has(port)) {
+      const validContainerPort = Boolean(shardContext?.allowContainerSplitPort)
+        && [...containerTargets.values()].some((ports) => ports.has(port));
+      if (!Number.isInteger(port) || (!dbPorts.has(port) && !validContainerPort)) {
         problems.push(`${name} targets port ${trimmed}, which is not this shard's allocated database port (${[...dbPorts].join(', ')})`);
       }
     }
@@ -319,18 +336,27 @@ function inspectValue(name, rawValue, allowed, shardContext, problems) {
  */
 export function envProblems(env, safety, shardContext = null) {
   const allowed = new Set(safety.allowHosts.map(normalizeHost));
+  const containerHosts = new Set((shardContext?.dbContainers ?? []).map((e) => normalizeHost(e.host)));
   const problems = [];
   const splitHostVars = [];
+  const splitHostValues = [];
   let hasSplitPortVar = false;
 
   for (const [name, value] of Object.entries(env)) {
-    if (safety.forbidEnv.includes(name) && value) problems.push(`${name} is set, but the config forbids it in a shard`);
-    inspectValue(name, value, allowed, shardContext, problems);
     const trimmed = String(value ?? '').trim();
-    if (trimmed && !extractUriTokens(trimmed).length) {
-      if (DB_HOST_VAR.test(name) && !trimmed.startsWith('/')) splitHostVars.push(name);
-      if (DB_PORT_VAR.test(name)) hasSplitPortVar = true;
+    if (trimmed && !extractUriTokens(trimmed).length && DB_HOST_VAR.test(name) && !trimmed.startsWith('/')) {
+      splitHostVars.push(name);
+      splitHostValues.push(normalizeHost(trimmed));
     }
+  }
+  const allowContainerSplitPort = splitHostValues.length > 0 && splitHostValues.every((h) => containerHosts.has(h));
+  const effectiveContext = shardContext ? { ...shardContext, allowContainerSplitPort } : null;
+
+  for (const [name, value] of Object.entries(env)) {
+    if (safety.forbidEnv.includes(name) && value) problems.push(`${name} is set, but the config forbids it in a shard`);
+    inspectValue(name, value, allowed, effectiveContext, problems);
+    const trimmed = String(value ?? '').trim();
+    if (trimmed && !extractUriTokens(trimmed).length && DB_PORT_VAR.test(name)) hasSplitPortVar = true;
   }
 
   if (shardContext?.dbPorts && splitHostVars.length && !hasSplitPortVar) {
@@ -492,7 +518,7 @@ export function dryPlaceholders(portsOrConfig, provider = null) {
     const ports = config.ports ?? portsOrConfig;
     const shard = { index: 1, projectId: 'ss_dryrun00_1', web: ports.app + 1, ...provider.layoutPorts(1, ports) };
     const creds = provider.dryCredentials(shard, config);
-    return placeholders(shard, creds, { runId: 'dryrun00', total: 1 }, provider);
+    return placeholders(shard, creds, { runId: 'dryrun00', total: 1 }, provider, config);
   }
   const ports = portsOrConfig;
   const basePort = ports.database ?? ports.supabase;

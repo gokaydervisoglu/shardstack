@@ -75,6 +75,10 @@ export const supabaseProvider = {
     return [shard.supabase.db, shard.supabase.pooler, shard.supabase.shadow];
   },
 
+  shardDbContainers(shard) {
+    return [{ host: `supabase_db_${shard.projectId}`, ports: [5432] }];
+  },
+
   async checkTools(env, cwd) {
     const r = await run('supabase', ['--version'], { env, cwd, timeoutMs: 20000 });
     if (r.code !== 0) {
@@ -99,7 +103,8 @@ export const supabaseProvider = {
     }
   },
 
-  dryCredentials(shard) {
+  dryCredentials(shard, config = null) {
+    const isolateNetwork = config?.database?.isolateNetwork ?? true;
     return {
       url: `http://127.0.0.1:${shard.supabase.api}`,
       dbUrl: `postgresql://postgres:postgres@127.0.0.1:${shard.supabase.db}/postgres`,
@@ -109,11 +114,14 @@ export const supabaseProvider = {
       secretKey: 'shardstack-dry-run',
       jwtSecret: 'shardstack-dry-run',
       mailUrl: `http://127.0.0.1:${shard.supabase.inbucket}`,
+      container: `supabase_db_${shard.projectId}`,
+      network: isolateNetwork ? `${shard.projectId}_net` : `supabase_network_${shard.projectId}`,
     };
   },
 
-  placeholders(shard, creds) {
+  placeholders(shard, creds, config = null) {
     const parsed = safeParseUrl(creds.dbUrl);
+    const isolateNetwork = config?.database?.isolateNetwork ?? true;
     return {
       'supabase.url': creds.url,
       'supabase.dbUrl': creds.dbUrl,
@@ -129,6 +137,8 @@ export const supabaseProvider = {
       'db.name': parsed?.pathname?.replace(/^\//, '') || 'postgres',
       'db.user': parsed?.username ? decodeURIComponent(parsed.username) : 'postgres',
       'db.password': parsed?.password ? decodeURIComponent(parsed.password) : 'postgres',
+      'db.container': creds.container ?? `supabase_db_${shard.projectId}`,
+      'db.network': creds.network ?? (isolateNetwork ? `${shard.projectId}_net` : `supabase_network_${shard.projectId}`),
     };
   },
 

@@ -231,3 +231,63 @@ test('deduplicateStale and removeAllStale never remove overlapping resources twi
   const kinds = calls.map((c) => `${c.provider}:${c.containers.length ? 'c' : c.volumes.length ? 'v' : 'n'}`);
   assert.deepEqual(kinds, ['supabase:c', 'mariadb:c', 'supabase:v', 'supabase:n', 'mariadb:n']);
 });
+
+test('providers expose {db.container} and {db.network} placeholders in dry-run and live contexts (#4)', () => {
+  const mariaConfig = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'docker run --network {db.network} -p 127.0.0.1:{port}:3000 app' },
+    database: { provider: 'mariadb' },
+    env: {
+      DB_CONTAINER: '{db.container}',
+      DB_NETWORK: '{db.network}',
+      DATABASE_URL: 'mysql://{db.user}:{db.password}@{db.container}:3306/{db.name}',
+    },
+  });
+  assert.equal(checkEnv(mariaConfig).level, 'pass');
+
+  const noNetConfig = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mysql', isolateNetwork: false },
+    env: { DB_CONTAINER: '{db.container}', DB_NETWORK: '{db.network}' },
+  });
+  const mysqlProvider = getProvider('mysql');
+  const dryMysql = mysqlProvider.placeholders(
+    { index: 1, projectId: 'ss_abcd1234_1', db: { host: '127.0.0.1', port: 33101 } },
+    mysqlProvider.dryCredentials({ index: 1, projectId: 'ss_abcd1234_1', db: { host: '127.0.0.1', port: 33101 } }, noNetConfig),
+    noNetConfig,
+  );
+  assert.equal(dryMysql['db.container'], 'ss_abcd1234_1_db');
+  assert.equal(dryMysql['db.network'], '');
+
+  const sbConfig = resolveConfig('/repo', {
+    database: { provider: 'supabase' },
+    env: {
+      DB_CONTAINER: '{db.container}',
+      DB_NETWORK: '{db.network}',
+      DATABASE_URL: 'postgresql://postgres:postgres@{db.container}:5432/postgres',
+    },
+  });
+  assert.equal(checkEnv(sbConfig).level, 'pass');
+
+  // Foreign shard container or loopback default port 3306 must still be rejected.
+  const foreignContainer = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DATABASE_URL: 'mysql://u:p@ss_other999_1_db:3306/app' },
+  });
+  assert.equal(checkEnv(foreignContainer).level, 'fail');
+
+  const hostDefaultPort = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DB_HOST: '127.0.0.1', DB_PORT: '3306' },
+  });
+  assert.equal(checkEnv(hostDefaultPort).level, 'fail');
+
+  const splitContainerValid = resolveConfig('/repo', {
+    app: { dir: '.', framework: 'custom', build: null, start: 'node server.mjs --port {port}' },
+    database: { provider: 'mariadb' },
+    env: { DB_HOST: '{db.container}', DB_PORT: '3306' },
+  });
+  assert.equal(checkEnv(splitContainerValid).level, 'pass');
+>>>>>>> 30e4101 (feat(placeholders): expose {db.container} and {db.network} placeholders (#4))
+});

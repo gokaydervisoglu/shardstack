@@ -5,6 +5,7 @@
 export type Placeholder =
   | '{app.url}' | '{app.port}' | '{port}' | '{buildDir}'
   | '{db.url}' | '{db.host}' | '{db.port}' | '{db.name}' | '{db.user}' | '{db.password}' | '{db.rootPassword}'
+  | '{db.container}' | '{db.network}'
   | '{supabase.url}' | '{supabase.dbUrl}' | '{supabase.anonKey}' | '{supabase.serviceRoleKey}'
   | '{supabase.publishableKey}' | '{supabase.secretKey}' | '{supabase.jwtSecret}' | '{supabase.mailUrl}'
   | '{shard.index}' | '{shard.total}' | '{run.id}';
