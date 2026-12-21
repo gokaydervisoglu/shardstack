@@ -1,22 +1,22 @@
-// `shardstack run`: lists the suite, plans the shards, gives every shard its own Supabase stack, app
-// build and app server, runs Playwright in all of them at once, checks the result and removes
-// everything it started, also when the run fails or is interrupted.
+// `shardstack run`: lists the suite, plans the shards, gives every shard its own database instance,
+// app build (when configured) and app server, runs Playwright in all of them at once, checks the
+// result and removes everything it started, also when the run fails or is interrupted.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createBuildDir, removeBuilds, restoreNextEnv, snapshotNextEnv, startApp, stopApp, waitForApp } from '../build.mjs';
-import { checkDocker, checkEnv, checkFiles, checkNode, checkResources, checkSupabaseCli, failed } from '../checks.mjs';
+import { checkDocker, checkEnv, checkFiles, checkNode, checkProviderTools, checkResources, failed } from '../checks.mjs';
 import { loadConfig } from '../config.mjs';
-import { baseEnv, dryPlaceholders, envProblems, fill, fillEnv, placeholders } from '../env.mjs';
+import { baseEnv, commandProblems, dotEnvProblems, dryPlaceholders, envProblems, fill, fillEnv, passEnvProblems, placeholders, redactSecrets, userPassEnvValues } from '../env.mjs';
 import { sourceFingerprint } from '../fingerprint.mjs';
 import { BUILD_DIR_ENV } from '../next.mjs';
 import { listTests } from '../inventory.mjs';
 import { filesByProject, layoutShards, planShards, selectFiles } from '../plan.mjs';
-import { cpuTemperatureC, exited, startTree, stopTree } from '../platform.mjs';
+import { checkPortFree, cpuTemperatureC, exited, startTree, stopTree } from '../platform.mjs';
 import { ENV, playwrightCli } from '../playwright.mjs';
 import { run as runProcess } from '../proc.mjs';
+import { findAllStale, getProvider, removeAllStale } from '../providers/index.mjs';
 import { evaluate, timingsFrom } from '../report.mjs';
 import { acquireLock, liveRunIds, newRunId, readSkips, readTimings, registerRun, saveTimings, writeJson } from '../state.mjs';
-import { createWorkdir, findStale, removeStack, removeStale, stackCredentials, startStack } from '../supabase.mjs';
 import { MARK, bold, dim, green, red, say, seconds, shardLine, yellow } from '../ui.mjs';
 
 const KEEP_RUNS = 5;
@@ -27,12 +27,15 @@ const KEEP_RUNS = 5;
  */
 export async function runCommand({ root, shards: requested, files, dryRun = false }) {
   const config = await loadConfig(root);
+  const provider = getProvider(config.database.provider);
   const appDir = config.paths.app;
-  const env0 = baseEnv(process.env, { root, appDir, passEnv: config.safety.passEnv });
+  const pwDir = path.dirname(config.paths.playwrightConfig);
+  const pwSearchDirs = [pwDir, appDir, root];
+  const env0 = baseEnv(process.env, { root, appDir, passEnv: config.safety.passEnv, extraBinDirs: [pwDir] });
 
   // 1. Preconditions.
   const checks = [checkNode(), ...checkFiles(config), checkEnv(config)];
-  if (!dryRun) checks.push(await checkDocker(env0), await checkSupabaseCli(env0, root));
+  if (!dryRun) checks.push(await checkDocker(env0), ...(await checkProviderTools(config, env0, root)));
   const blocking = failed(checks);
   if (blocking.length) {
     for (const c of blocking) say(`${MARK.fail} ${c.name}: ${c.detail}${c.fix ? dim(` (${c.fix})`) : ''}`);
@@ -41,7 +44,12 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   }
 
   // 2. The suite and the plan.
-  const listing = await listTests({ appDir, shardConfig: config.paths.playwrightShardConfig, env: { ...env0, ...fillEnv(config.env, dryPlaceholders(config.ports)) } });
+  const listing = await listTests({
+    appDir,
+    shardConfig: config.paths.playwrightShardConfig,
+    searchDirs: pwSearchDirs,
+    env: { ...env0, ...fillEnv(config.env, dryPlaceholders(config, provider)) },
+  });
   const support = new Set(listing.support);
   const all = listing.tests.filter((t) => !support.has(t.project));
   const tests = selectFiles(all, files);
@@ -52,21 +60,22 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   const timings = readTimings(config.paths.out);
   const plan = planShards(tests, timings, count);
   const runId = newRunId();
-  const layout = layoutShards(count, runId, config.ports);
+  const layout = layoutShards(count, runId, config.ports, provider);
   say(`${bold('shardstack')} ${dim(`run ${runId}`)}: ${tests.length} tests in ${groups} spec files, ${count} shard${count === 1 ? '' : 's'}` +
     `${requested ? '' : dim(` (machine allows ${capacity})`)}${plan.untimed ? dim(`, ${plan.untimed} without a recorded time`) : ''}`);
-  for (const s of plan.shards) say(dim(`  shard ${s.index}: ${s.tests.length} tests, ~${seconds(s.ms)}, ports app ${layout[s.index - 1].web} / supabase ${layout[s.index - 1].supabase.api}`));
+  for (const s of plan.shards) {
+    const sh = layout[s.index - 1];
+    say(dim(`  shard ${s.index}: ${s.tests.length} tests, ~${seconds(s.ms)}, ports app ${sh.web} / ${provider.portSummary(sh)}`));
+  }
   if (dryRun) return 0;
 
   // 3. Run.
   const releaseLock = acquireLock(config.paths.out, runId);
   const unregister = registerRun(runId, root);
   const runDir = path.join(config.paths.out, 'runs', runId);
-  mkdirSync(runDir, { recursive: true });
-  writeJson(path.join(runDir, 'plan.json'), { runId, count, shards: plan.shards.map((s) => ({ index: s.index, ms: s.ms, groups: s.groups })) });
   const started = Date.now();
-  const nextEnv = snapshotNextEnv(appDir);
-  const sourceStart = sourceFingerprint(root);
+  let nextEnv = null;
+  let sourceStart = null;
   const children = new Set();
   const stacks = new Set();
   let aborted = null;
@@ -77,30 +86,39 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     for (const child of children) stopTree(child, { graceMs: 5000 });
   };
   const onSignal = (signal) => abort(`received ${signal}`);
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
-  const timeout = setTimeout(() => abort(`the run took longer than timeoutMin (${config.timeoutMin} min)`), config.timeoutMin * 60000);
-
-  // Stacks left by runs that died without cleaning up hold ports and memory.
-  const stale = findStale(liveRunIds());
-  if (stale.containers.length || stale.networks.length) {
-    const removed = removeStale(stale);
-    say(dim(`Removed leftovers of earlier runs: ${removed.containers} containers, ${removed.volumes} volumes, ${removed.networks} networks.`));
-  }
+  let timeout = null;
 
   const results = [];
   try {
-    const outcomes = await Promise.all(plan.shards.map((s) => runShard({ config, env0, runId, runDir, total: count, shard: layout[s.index - 1], files: filesByProject(s), children, stacks, isAborted: () => aborted })));
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    writeJson(path.join(runDir, 'plan.json'), { runId, provider: provider.name, count, shards: plan.shards.map((s) => ({ index: s.index, ms: s.ms, groups: s.groups })) });
+    nextEnv = config.app.framework === 'next' ? snapshotNextEnv(appDir) : null;
+    sourceStart = sourceFingerprint(root);
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+    timeout = setTimeout(() => abort(`the run took longer than timeoutMin (${config.timeoutMin} min)`), config.timeoutMin * 60000);
+
+    // Stacks left by runs that died without cleaning up hold ports and memory.
+    const stale = findAllStale(liveRunIds());
+    if (stale.containers.length || stale.volumes.length || stale.networks.length) {
+      const removed = removeAllStale(stale);
+      say(dim(`Removed leftovers of earlier runs: ${removed.containers} containers, ${removed.volumes} volumes, ${removed.networks} networks.`));
+    }
+
+    const outcomes = await Promise.all(plan.shards.map((s) => runShard({
+      config, provider, pwSearchDirs, env0, runId, runDir, total: count,
+      shard: layout[s.index - 1], files: filesByProject(s), children, stacks, isAborted: () => aborted,
+    })));
     results.push(...outcomes);
   } finally {
-    clearTimeout(timeout);
+    if (timeout) clearTimeout(timeout);
     say(dim('Cleaning up…'));
     await Promise.all([...children].map((c) => stopTree(c, { graceMs: 5000 })));
     await Promise.all([...stacks].map(async ({ shard, workdir }) => {
-      try { await removeStack(shard, { workdir, env: env0 }); } catch (error) { say(yellow(`  shard ${shard.index}: cleanup incomplete (${error.message}); "npx shardstack clean" removes the rest`)); }
+      try { await provider.remove(shard, { workdir, env: env0 }); } catch (error) { say(yellow(`  shard ${shard.index}: cleanup incomplete (${redactSecrets(error.message)}); "npx shardstack clean" removes the rest`)); }
     }));
-    removeBuilds(appDir, runId);
-    restoreNextEnv(nextEnv);
+    if (config.app.build !== null) removeBuilds(appDir, runId);
+    if (nextEnv) restoreNextEnv(nextEnv);
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
     unregister();
@@ -116,8 +134,8 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   if (aborted) verdict.problems.unshift({ code: 'RUN_ABORTED', detail: aborted });
   if (aborted) { verdict.exitCode = 2; verdict.ok = false; }
   if (results.every((r) => r.report) && !aborted) saveTimings(config.paths.out, timingsFrom(results), all.map((t) => t.key));
-  const htmlReport = await mergeReports({ appDir, runDir, env: env0 });
-  const summary = { runId, startedAt: new Date(started).toISOString(), durationMs: Date.now() - started, shards: count, ...verdict, htmlReport };
+  const htmlReport = await mergeReports({ appDir, pwSearchDirs, runDir, env: env0 });
+  const summary = { runId, provider: provider.name, startedAt: new Date(started).toISOString(), durationMs: Date.now() - started, shards: count, ...verdict, htmlReport };
   writeJson(path.join(runDir, 'summary.json'), summary);
   writeJson(path.join(config.paths.out, 'last-run.json'), summary);
   pruneRuns(path.join(config.paths.out, 'runs'));
@@ -138,9 +156,9 @@ async function coolDown(maxC, index, isAborted) {
   }
 }
 
-async function runShard({ config, env0, runId, runDir, total, shard, files, children, stacks, isAborted }) {
+async function runShard({ config, provider, pwSearchDirs, env0, runId, runDir, total, shard, files, children, stacks, isAborted }) {
   const dir = path.join(runDir, `shard-${shard.index}`);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const log = (name) => path.join(dir, `${name}.log`);
   const appUrl = `http://127.0.0.1:${shard.web}`;
   const result = { index: shard.index, report: null, exitCode: null, setupError: null };
@@ -153,32 +171,65 @@ async function runShard({ config, env0, runId, runDir, total, shard, files, chil
   };
   const track = (child) => { children.add(child); child.once('close', () => children.delete(child)); return child; };
   let server = null;
+  let shardSecrets = [];
   try {
     const workdir = path.join(dir, 'stack');
-    createWorkdir(shard, { supabaseDir: config.paths.supabase, workdir, appUrl });
+    provider.prepare(shard, { config, workdir, appUrl });
     stacks.add({ shard, workdir });
-    await step('database up', () => startStack(shard, { root: config.root, workdir, exclude: config.supabase.exclude, isolateNetwork: config.supabase.isolateNetwork, env: env0 }));
-    const stack = await stackCredentials(shard, { workdir, env: env0 });
-    const values = placeholders(shard, stack, { runId, total });
+    await step('database up', () => provider.start(shard, { config, workdir, env: env0, isAborted }));
+    const creds = await provider.credentials(shard, { config, workdir, env: env0 });
+    shardSecrets = [creds.password, creds.rootPassword, creds.serviceRoleKey, creds.secretKey, creds.jwtSecret].filter(Boolean);
+    const values = placeholders(shard, creds, { runId, total }, provider);
     const shardEnv = fillEnv(config.env, values);
-    const problems = envProblems(shardEnv, config.safety);
+    const shardContext = { dbPorts: provider.allowedDbPorts(shard) };
+    const effectiveEnv = { ...userPassEnvValues(env0, config.safety.passEnv, shardEnv), ...shardEnv };
+    const preCommands = {
+      migrate: config.migrate ? fill(config.migrate, values) : null,
+      seed: config.seed ? fill(config.seed, values) : null,
+    };
+    const problems = [
+      ...passEnvProblems(config.safety.passEnv, config.env, config.safety),
+      ...envProblems(effectiveEnv, config.safety, shardContext),
+      ...commandProblems(preCommands, config.safety, shardContext),
+      ...dotEnvProblems(pwSearchDirs, config.env, config.safety, shardContext, config.root),
+    ];
     if (problems.length) throw new Error(`unsafe shard env: ${problems.join('; ')}`);
     const env = { ...env0, ...shardEnv };
+
+    if (config.migrate) {
+      await step('migrated', async () => {
+        const code = await exited(track(startTree(preCommands.migrate, { cwd: config.root, env, logPath: log('migrate') })));
+        if (code !== 0) throw new Error(`migrate command failed (exit ${code}), see ${log('migrate')}`);
+      });
+    }
     if (config.seed) {
       await step('seeded', async () => {
-        const code = await exited(track(startTree(fill(config.seed, values), { cwd: config.root, env, logPath: log('seed') })));
+        const code = await exited(track(startTree(preCommands.seed, { cwd: config.root, env, logPath: log('seed') })));
         if (code !== 0) throw new Error(`seed command failed (exit ${code}), see ${log('seed')}`);
       });
     }
-    const buildDir = createBuildDir(config.paths.app, runId, shard);
-    const commandValues = { ...values, buildDir };
-    await coolDown(config.temperatureGuard.maxC, shard.index, isAborted);
-    await step('app built', async () => {
-      const child = track(startTree(fill(config.app.build, commandValues), { cwd: config.paths.app, env: { ...env, [BUILD_DIR_ENV]: buildDir }, logPath: log('build') }));
-      const code = await exited(child);
-      if (code !== 0) throw new Error(`app build failed (exit ${code}), see ${log('build')}`);
-    });
-    server = track(startApp({ command: fill(config.app.start, commandValues), appDir: config.paths.app, env, buildDir, logPath: log('app') }));
+
+    let buildDir = null;
+    let commandValues = values;
+    if (config.app.build !== null) {
+      buildDir = createBuildDir(config.paths.app, runId, shard);
+      commandValues = { ...values, buildDir };
+      const filledBuild = fill(config.app.build, commandValues);
+      const buildProblems = commandProblems({ 'app.build': filledBuild }, config.safety, shardContext);
+      if (buildProblems.length) throw new Error(`unsafe build command: ${buildProblems.join('; ')}`);
+      await coolDown(config.temperatureGuard.maxC, shard.index, isAborted);
+      await step('app built', async () => {
+        const child = track(startTree(filledBuild, { cwd: config.paths.app, env: { ...env, [BUILD_DIR_ENV]: buildDir }, logPath: log('build') }));
+        const code = await exited(child);
+        if (code !== 0) throw new Error(`app build failed (exit ${code}), see ${log('build')}`);
+      });
+    }
+
+    const filledStart = fill(config.app.start, commandValues);
+    const startProblems = commandProblems({ 'app.start': filledStart }, config.safety, shardContext);
+    if (startProblems.length) throw new Error(`unsafe start command: ${startProblems.join('; ')}`);
+    await checkPortFree(shard.web, '127.0.0.1');
+    server = track(startApp({ command: filledStart, appDir: config.paths.app, env, buildDir, logPath: log('app') }));
     await step('app up', () => waitForApp(`${appUrl}${config.app.readyPath}`, { child: server, timeoutSec: config.app.readyTimeoutSec }));
     const reportJson = path.join(dir, 'report.json');
     const pwEnv = {
@@ -187,7 +238,7 @@ async function runShard({ config, env0, runId, runDir, total, shard, files, chil
       [ENV.reportJson]: reportJson, [ENV.blobDir]: path.join(runDir, 'blob'), [ENV.runId]: runId,
       [ENV.index]: String(shard.index), [ENV.total]: String(total), PLAYWRIGHT_HTML_OPEN: 'never',
     };
-    const cli = playwrightCli(config.paths.app);
+    const cli = playwrightCli(config.paths.app, pwSearchDirs);
     const command = [process.execPath, cli, 'test', '-c', config.paths.playwrightShardConfig].map(quote).join(' ');
     result.exitCode = await step('tests done', () => exited(track(startTree(command, { cwd: config.paths.app, env: pwEnv, logPath: log('playwright') }))));
     if (existsSync(reportJson)) {
@@ -197,9 +248,10 @@ async function runShard({ config, env0, runId, runDir, total, shard, files, chil
     if (isAborted()) {
       result.setupError = 'stopped with the run';
     } else {
-      result.setupError = error.message;
-      shardLine(shard.index, red(error.message.split('\n')[0]));
-      writeFileSync(log('error'), `${error.stack ?? error.message}\n`);
+      const safeMessage = redactSecrets(error.message, shardSecrets);
+      result.setupError = safeMessage;
+      shardLine(shard.index, red(safeMessage.split('\n')[0]));
+      writeFileSync(log('error'), `${redactSecrets(error.stack ?? error.message, shardSecrets)}\n`, { mode: 0o600 });
     }
   } finally {
     if (server) await stopApp(server);
@@ -209,11 +261,11 @@ async function runShard({ config, env0, runId, runDir, total, shard, files, chil
 
 const quote = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `"${arg.replace(/(["\\$`])/g, '\\$1')}"`);
 
-async function mergeReports({ appDir, runDir, env }) {
+async function mergeReports({ appDir, pwSearchDirs, runDir, env }) {
   const blobDir = path.join(runDir, 'blob');
   if (!existsSync(blobDir) || !readdirSync(blobDir).length) return null;
   const out = path.join(runDir, 'html-report');
-  const r = await runProcess(process.execPath, [playwrightCli(appDir), 'merge-reports', '--reporter', 'html', blobDir], {
+  const r = await runProcess(process.execPath, [playwrightCli(appDir, pwSearchDirs), 'merge-reports', '--reporter', 'html', blobDir], {
     cwd: appDir, env: { ...env, PLAYWRIGHT_HTML_OUTPUT_DIR: out, PLAYWRIGHT_HTML_REPORT: out, PLAYWRIGHT_HTML_OPEN: 'never' }, timeoutMs: 5 * 60000,
   });
   return r.code === 0 && existsSync(path.join(out, 'index.html')) ? path.join(out, 'index.html') : null;

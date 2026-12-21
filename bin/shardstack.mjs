@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { ConfigError } from '../src/config.mjs';
 import { LockedError } from '../src/state.mjs';
 
-const HELP = `shardstack: run Playwright E2E tests in parallel, each shard on its own Supabase stack and app build.
+const HELP = `shardstack: run Playwright E2E tests in parallel, each shard on its own database and app server.
 
 Usage: shardstack <command> [options]
 
@@ -20,6 +20,7 @@ Options for run:
   --dry-run         list the suite and show the plan; start nothing
 
 Options for init:
+  --provider <name> database provider: supabase, mariadb or mysql
   --yes             apply changes to existing files without asking
   --dry-run         show the changes only
   --force           rewrite shardstack.config and the shard config if they exist
@@ -35,7 +36,8 @@ async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
-      shards: { type: 'string' }, files: { type: 'string' }, 'dry-run': { type: 'boolean' }, yes: { type: 'boolean', short: 'y' },
+      shards: { type: 'string' }, files: { type: 'string' }, provider: { type: 'string' },
+      'dry-run': { type: 'boolean' }, yes: { type: 'boolean', short: 'y' },
       force: { type: 'boolean' }, 'no-next-wrap': { type: 'boolean' }, cwd: { type: 'string' },
       help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
     },
@@ -58,7 +60,7 @@ async function main() {
     }
     case 'doctor': return (await import('../src/commands/doctor.mjs')).doctorCommand({ root });
     case 'clean': return (await import('../src/commands/clean.mjs')).cleanCommand({ root });
-    case 'init': return (await import('../src/commands/init.mjs')).initCommand({ root, yes: values.yes, dryRun: values['dry-run'], force: values.force, nextWrap: !values['no-next-wrap'] });
+    case 'init': return (await import('../src/commands/init.mjs')).initCommand({ root, provider: values.provider, yes: values.yes, dryRun: values['dry-run'], force: values.force, nextWrap: !values['no-next-wrap'] });
     default: console.error(`unknown command "${command}"\n\n${HELP}`); return 2;
   }
 }
