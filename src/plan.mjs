@@ -5,20 +5,30 @@
 export const SUPABASE_PORTS = Object.freeze({ inspector: 0, api: 1, db: 2, shadow: 3, pooler: 4, studio: 5, inbucket: 6, smtp: 7, pop3: 8, analytics: 9 });
 
 /**
- * Ports and Supabase project id of each shard. Shard k (1-based) owns the app port `ports.app + k`
- * and the Supabase block `ports.supabase + k * step` (offsets in SUPABASE_PORTS).
+ * Ports and project id of each shard. Shard k (1-based) owns the app port `ports.app + k`
+ * and whatever database port(s) the active provider allocates via `provider.layoutPorts(k, ports)`.
+ * When `provider` is omitted, defaults to the Supabase port block layout for backwards compatibility.
  * @param {number} count
  * @param {string} runId
- * @param {{ app: number, supabase: number, step: number }} ports
+ * @param {{ app: number, database?: number, supabase?: number, step: number }} ports
+ * @param {{ layoutPorts: (index: number, ports: any) => Record<string, any> } | null} [provider]
  */
-export function layoutShards(count, runId, ports) {
+export function layoutShards(count, runId, ports, provider = null) {
   if (!/^[a-z0-9]{8}$/.test(runId)) throw new Error(`invalid run id: ${runId}`);
   return Array.from({ length: count }, (_, i) => {
     const index = i + 1;
-    const base = ports.supabase + index * ports.step;
-    const supabase = Object.fromEntries(Object.entries(SUPABASE_PORTS).map(([name, offset]) => [name, base + offset]));
-    return { index, projectId: `ss_${runId}_${index}`, web: ports.app + index, supabase };
+    const extra = provider
+      ? provider.layoutPorts(index, ports)
+      : defaultSupabaseLayout(index, ports);
+    return { index, projectId: `ss_${runId}_${index}`, web: ports.app + index, ...extra };
   });
+}
+
+function defaultSupabaseLayout(index, ports) {
+  const basePort = ports.database ?? ports.supabase;
+  const base = basePort + index * ports.step;
+  const supabase = Object.fromEntries(Object.entries(SUPABASE_PORTS).map(([name, offset]) => [name, base + offset]));
+  return { supabase, db: { host: '127.0.0.1', port: supabase.db } };
 }
 
 /** The project ids this package creates; anything else on the machine is never touched. */

@@ -1,11 +1,12 @@
-// `shardstack init`: finds the app, the Supabase project and the Playwright config of a repository,
-// and writes what a run needs: the shardstack config, the Playwright shard config, withShardBuild() in
-// next.config, a package.json script and .gitignore entries. Shows every change first; changes to
-// existing files need --yes (or a "y" at the prompt).
+// `shardstack init`: finds the app, database setup and Playwright config of a repository, and writes
+// what a run needs: the shardstack config, the Playwright shard config, withShardBuild() in
+// next.config (for Next.js), a package.json script and .gitignore entries. Shows every change first;
+// changes to existing files need --yes (or a "y" at the prompt).
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { CONFIG_FILES, defaultShardConfig } from '../config.mjs';
+import { CONFIG_FILES, ConfigError, defaultShardConfig } from '../config.mjs';
+import { PROVIDER_NAMES } from '../providers/index.mjs';
 import { bold, dim, green, say, yellow } from '../ui.mjs';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.next', '.shardstack', '.shardstack-build', 'dist', 'build', 'out', 'coverage', '.turbo', '.vercel']);
@@ -25,17 +26,36 @@ export function findUp(root, names, depth = 3) {
   return found.sort((a, b) => a.split(path.sep).length - b.split(path.sep).length);
 }
 
+/** Detects whether the repository uses Supabase, MariaDB or MySQL when `--provider` is omitted. */
+export function detectProvider(root, supabaseDir) {
+  if (supabaseDir) return 'supabase';
+  for (const compose of findUp(root, ['compose.yml', 'compose.yaml', 'docker-compose.yml', 'docker-compose.yaml'], 2)) {
+    const text = safeRead(compose);
+    if (/\bimage\s*:\s*["']?(?:[\w.-]+\/)?mariadb(?::|\s|$)/i.test(text)) return 'mariadb';
+    if (/\bimage\s*:\s*["']?(?:[\w.-]+\/)?mysql(?::|\s|$)/i.test(text)) return 'mysql';
+  }
+  for (const schema of findUp(root, ['schema.prisma'], 3)) {
+    if (/provider\s*=\s*"mysql"/.test(safeRead(schema))) return 'mariadb';
+  }
+  return null;
+}
+
+const safeRead = (file) => { try { return readFileSync(file, 'utf8'); } catch { return ''; } };
+
 /** Where things are in the repository. */
 export function detect(root) {
   const supabaseToml = findUp(root, ['config.toml', 'config.jsonc', 'config.json'], 3).find((f) => path.basename(path.dirname(f)) === 'supabase');
   const nextConfig = findUp(root, NEXT_CONFIGS, 3)[0] ?? null;
   const pwConfig = findUp(root, PW_CONFIGS, 3)[0] ?? null;
+  const prismaSchema = findUp(root, ['schema.prisma'], 3)[0] ?? null;
+  const supabaseDir = supabaseToml ? path.dirname(supabaseToml) : null;
   const appDir = nextConfig ? path.dirname(nextConfig) : pwConfig ? path.dirname(pwConfig) : root;
-  return { appDir, nextConfig, pwConfig, supabaseDir: supabaseToml ? path.dirname(supabaseToml) : null };
+  const provider = detectProvider(root, supabaseDir);
+  return { appDir, nextConfig, pwConfig, supabaseDir, prismaSchema, provider };
 }
 
-/** Variables of the app's env files that point at Supabase or the app, mapped to shard placeholders. */
-export function guessEnv(appDir) {
+/** Variables of the app's env files that point at the database or app, mapped to shard placeholders. */
+export function guessEnv(appDir, provider = 'supabase') {
   const names = new Set();
   for (const file of ['.env.example', '.env.local.example', '.env.sample', '.env.local', '.env', '.env.test', '.env.development']) {
     const p = path.join(appDir, file);
@@ -47,13 +67,23 @@ export function guessEnv(appDir) {
   }
   const env = {};
   for (const name of [...names].sort()) {
-    const value = placeholderFor(name);
+    const value = placeholderFor(name, provider);
     if (value) env[name] = value;
   }
   return env;
 }
 
-export function placeholderFor(name) {
+export function placeholderFor(name, provider = 'supabase') {
+  if (provider === 'mariadb' || provider === 'mysql') {
+    if (/(?:^|_)(?:DATABASE|DB|MYSQL|MARIADB)_?URL$/.test(name)) return '{db.url}';
+    if (/(?:^|_)(?:DATABASE|DB|MYSQL|MARIADB)_?HOST(?:NAME)?$/.test(name)) return '{db.host}';
+    if (/(?:^|_)(?:DATABASE|DB|MYSQL|MARIADB)_?PORT$/.test(name)) return '{db.port}';
+    if (/(?:^|_)(?:DATABASE|DB|MYSQL|MARIADB)_?(?:NAME|DATABASE)$/.test(name)) return '{db.name}';
+    if (/(?:^|_)(?:DATABASE|DB|MYSQL|MARIADB)_?USER(?:NAME)?$/.test(name)) return '{db.user}';
+    if (/(?:^|_)(?:DATABASE|DB|MYSQL|MARIADB)_?PASS(?:WORD)?$/.test(name)) return '{db.password}';
+    if (/(SITE|APP|BASE)_URL$/.test(name)) return '{app.url}';
+    return null;
+  }
   if (!/SUPABASE|SITE_URL|APP_URL|BASE_URL|DATABASE_URL|POSTGRES_URL/.test(name)) return null;
   if (/SERVICE_ROLE/.test(name)) return '{supabase.serviceRoleKey}';
   if (/SECRET_KEY/.test(name) && /SUPABASE/.test(name)) return '{supabase.secretKey}';
@@ -68,7 +98,7 @@ export function placeholderFor(name) {
 
 const rel = (root, p) => (path.relative(root, p) || '.').split(path.sep).join('/');
 
-export function configSource({ root, appDir, supabaseDir, pwConfig, framework, env }) {
+export function configSource({ root, appDir, supabaseDir, pwConfig, framework, env, provider = 'supabase', prismaSchema = null }) {
   const lines = [];
   lines.push("import { defineConfig } from 'shardstack';");
   lines.push('');
@@ -76,12 +106,21 @@ export function configSource({ root, appDir, supabaseDir, pwConfig, framework, e
   const app = rel(root, appDir);
   if (framework === 'next') lines.push(`  app: { dir: '${app}' },`);
   else lines.push(`  app: { dir: '${app}', framework: 'custom', build: 'npm run build', start: 'npm run start -- --port {port}' },`);
-  lines.push(`  supabase: { dir: '${rel(root, supabaseDir)}' },`);
+  if (provider === 'supabase') {
+    lines.push(`  supabase: { dir: '${rel(root, supabaseDir)}' },`);
+  } else {
+    lines.push(`  database: { provider: '${provider}' },`);
+    if (prismaSchema) lines.push("  // migrate: 'npx prisma migrate deploy',");
+  }
   lines.push(`  playwright: { config: '${rel(root, pwConfig)}' },`);
   lines.push('  // Each shard server and test process gets these, filled in for that shard.');
   lines.push('  env: {');
   for (const [name, value] of Object.entries(env)) lines.push(`    ${name}: '${value}',`);
-  if (!Object.keys(env).length) lines.push("    // NEXT_PUBLIC_SUPABASE_URL: '{supabase.url}',");
+  if (!Object.keys(env).length) {
+    lines.push(provider === 'supabase'
+      ? "    // NEXT_PUBLIC_SUPABASE_URL: '{supabase.url}',"
+      : "    DATABASE_URL: '{db.url}',");
+  }
   lines.push('  },');
   lines.push('});');
   return `${lines.join('\n')}\n`;
@@ -116,20 +155,36 @@ export function wrapNextConfig(source, file) {
   return body.slice(0, at) + imp + body.slice(at);
 }
 
-export async function initCommand({ root, yes = false, dryRun = false, force = false, nextWrap = true }) {
+export async function initCommand({ root, provider: requestedProvider, yes = false, dryRun = false, force = false, nextWrap = true }) {
+  if (requestedProvider !== undefined && !PROVIDER_NAMES.includes(requestedProvider)) {
+    throw new ConfigError(`--provider must be one of: ${PROVIDER_NAMES.join(', ')}`);
+  }
   const found = detect(root);
+  const provider = requestedProvider ?? found.provider;
   const problems = [];
-  if (!found.supabaseDir) problems.push('no Supabase project found (supabase/config.toml or config.jsonc; run "supabase init" first)');
+  if (!provider) {
+    problems.push(`no database setup detected (supabase/config.toml, Prisma mysql schema or compose file); pass --provider <${PROVIDER_NAMES.join('|')}>`);
+  } else if (provider === 'supabase' && !found.supabaseDir) {
+    problems.push('no Supabase project found (supabase/config.toml or config.jsonc; run "supabase init" first, or pass --provider mariadb|mysql)');
+  }
   if (!found.pwConfig) problems.push('no playwright.config found (run "npm init playwright" first)');
   if (problems.length) { for (const p of problems) say(yellow(`! ${p}`)); return 1; }
+
   const framework = found.nextConfig ? 'next' : 'custom';
   const typescript = existsSync(path.join(root, 'tsconfig.json')) || existsSync(path.join(found.appDir, 'tsconfig.json'));
+  const detectedEnv = guessEnv(found.appDir, provider);
   const changes = [];
   const existingConfig = CONFIG_FILES.map((n) => path.join(root, n)).find(existsSync);
   const configFile = existingConfig && !force ? null : existingConfig ?? path.join(root, typescript ? 'shardstack.config.ts' : 'shardstack.config.mjs');
   if (configFile) {
-    changes.push({ file: configFile, kind: existsSync(configFile) ? 'replace' : 'create',
-      content: configSource({ root, appDir: found.appDir, supabaseDir: found.supabaseDir, pwConfig: found.pwConfig, framework, env: guessEnv(found.appDir), typescript }) });
+    changes.push({
+      file: configFile,
+      kind: existsSync(configFile) ? 'replace' : 'create',
+      content: configSource({
+        root, appDir: found.appDir, supabaseDir: found.supabaseDir, pwConfig: found.pwConfig,
+        framework, env: detectedEnv, provider, prismaSchema: found.prismaSchema,
+      }),
+    });
   }
   const shardFile = path.join(root, defaultShardConfig(path.relative(root, found.pwConfig)));
   if (!existsSync(shardFile) || force) changes.push({ file: shardFile, kind: existsSync(shardFile) ? 'replace' : 'create', content: shardConfigSource(found.pwConfig) });
@@ -156,9 +211,12 @@ export async function initCommand({ root, yes = false, dryRun = false, force = f
   const missing = ['.shardstack/', '.shardstack-build/'].filter((entry) => !ignoreText.split(/\r?\n/).some((l) => l.trim().replace(/^\//, '') === entry || l.trim().replace(/^\//, '') === entry.slice(0, -1)));
   if (missing.length) changes.push({ file: gitignore, kind: ignoreText ? 'edit' : 'create', content: `${ignoreText}${ignoreText && !ignoreText.endsWith('\n') ? '\n' : ''}${ignoreText ? '\n' : ''}# shardstack\n${missing.join('\n')}\n`, note: `ignore ${missing.join(' and ')}` });
 
+  const providerNote = !requestedProvider && provider === 'mariadb' && found.prismaSchema
+    ? ' (detected from Prisma mysql datasource; pass --provider mysql for MySQL)'
+    : '';
   say(bold('shardstack init\n'));
   say(`  app:        ${rel(root, found.appDir)}${framework === 'next' ? ' (Next.js)' : ''}`);
-  say(`  supabase:   ${rel(root, found.supabaseDir)}`);
+  say(`  database:   ${provider}${provider === 'supabase' ? ` (${rel(root, found.supabaseDir)})` : providerNote}`);
   say(`  playwright: ${rel(root, found.pwConfig)}\n`);
   if (!changes.length) say(green('Nothing to change; this repository is set up.'));
   for (const c of changes) say(`  ${c.kind === 'create' ? green('+ create') : yellow('~ ' + c.kind)} ${rel(root, c.file)}${c.note ? dim(`  (${c.note})`) : ''}`);
@@ -174,6 +232,6 @@ export async function initCommand({ root, yes = false, dryRun = false, force = f
   }
   for (const c of changes) writeFileSync(c.file, c.content);
   say(green(`\nDone. Next: "npx shardstack doctor", then "npx shardstack run".`));
-  if (Object.keys(guessEnv(found.appDir)).length === 0) say(dim('No Supabase variables found in the env files; add the ones your app reads to the env section of the config.'));
+  if (Object.keys(detectedEnv).length === 0) say(dim(`No ${provider} variables found in the env files; add the ones your app reads to the env section of the config.`));
   return manualNext ? 1 : 0;
 }

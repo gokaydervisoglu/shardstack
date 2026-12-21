@@ -61,7 +61,8 @@ export function restoreNextEnv({ file, content }) {
 }
 
 /** Starts the shard's app server (stays running until stopApp). */
-export const startApp = ({ command, appDir, env, buildDir, logPath }) => startTree(command, { cwd: appDir, env: { ...env, [BUILD_DIR_ENV]: buildDir }, logPath });
+export const startApp = ({ command, appDir, env, buildDir, logPath }) =>
+  startTree(command, { cwd: appDir, env: buildDir ? { ...env, [BUILD_DIR_ENV]: buildDir } : env, logPath });
 export const stopApp = (child) => stopTree(child);
 
 /**

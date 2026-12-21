@@ -1,0 +1,17 @@
+{
+  "name": "shardstack-example-node-mariadb",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test:e2e": "playwright test",
+    "test:e2e:parallel": "shardstack run"
+  },
+  "dependencies": {
+    "mysql2": "^3.14.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.57.0",
+    "shardstack": "file:../.."
+  }
+}

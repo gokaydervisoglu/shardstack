@@ -5,11 +5,11 @@ import { run } from './proc.mjs';
 import { testsOf } from './report.mjs';
 
 /**
- * @param {{ appDir: string, shardConfig: string, env: NodeJS.ProcessEnv }} options
+ * @param {{ appDir: string, shardConfig: string, env: NodeJS.ProcessEnv, searchDirs?: string[] }} options
  * @returns {Promise<{ tests: ReturnType<typeof testsOf>, support: string[], testDirs: Record<string, string> }>}
  */
-export async function listTests({ appDir, shardConfig, env }) {
-  const cli = playwrightCli(appDir);
+export async function listTests({ appDir, shardConfig, env, searchDirs = [] }) {
+  const cli = playwrightCli(appDir, [path.dirname(shardConfig), ...searchDirs]);
   const r = await run(process.execPath, [cli, 'test', '--list', '--reporter=json', '-c', shardConfig], {
     cwd: appDir, env: { ...env, [ENV.mode]: 'list' }, timeoutMs: 5 * 60 * 1000,
   });

@@ -1,7 +1,7 @@
 {
   "name": "shardstack",
   "version": "0.1.0",
-  "description": "Run Playwright E2E tests in parallel, each shard against its own throwaway Supabase stack, app build and ports.",
+  "description": "Run Playwright E2E tests in parallel, each shard against its own throwaway database (Supabase, MariaDB or MySQL), app server and ports.",
   "type": "module",
   "license": "MIT",
   "author": "gokaydervisoglu",
@@ -51,6 +51,8 @@
     "playwright",
     "e2e",
     "supabase",
+    "mariadb",
+    "mysql",
     "parallel",
     "sharding",
     "nextjs",

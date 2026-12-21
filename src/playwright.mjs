@@ -53,23 +53,49 @@ export function shardConfig(base) {
   const files = JSON.parse(required(ENV.files));
   const support = supportProjects(base.projects);
   const index = required(ENV.index);
+  const appUrl = required(ENV.appUrl);
   return {
     ...base,
-    use: { ...base.use, baseURL: required(ENV.appUrl) },
+    use: { ...base.use, baseURL: appUrl },
     outputDir: required(ENV.outputDir),
     metadata: { ...(base.metadata ?? {}), shardstack: { runId: required(ENV.runId), shard: Number(index), total: Number(required(ENV.total)) } },
     reporter: [['list'], ['json', { outputFile: required(ENV.reportJson) }], ['blob', { outputDir: required(ENV.blobDir), fileName: `shard-${index}.zip` }]],
     projects: (base.projects ?? [{}]).map((project) => {
       const name = project.name ?? '';
-      if (support.has(name)) return project;
-      return { ...project, testMatch: (files[name] ?? []).map(fileMatcher) };
+      // Override project-level use.baseURL (including support projects) so no project bypasses the shard's app.
+      const use = project.use ? { ...project.use, baseURL: appUrl } : undefined;
+      if (support.has(name)) return use ? { ...project, use } : project;
+      return { ...project, ...(use ? { use } : {}), testMatch: (files[name] ?? []).map(fileMatcher) };
     }),
     webServer: undefined,
   };
 }
 
-/** Path of Playwright's CLI as installed for `appDir`. */
-export function playwrightCli(appDir) {
-  const require = createRequire(path.join(appDir, 'package.json'));
-  return path.join(path.dirname(require.resolve('@playwright/test/package.json')), 'cli.js');
+/**
+ * Resolves `@playwright/test/package.json` across candidate directories (monorepo-aware:
+ * Playwright config folder, app directory, repository root).
+ * @param {string | string[]} searchDirs
+ * @returns {string} absolute path to `@playwright/test/package.json`
+ */
+export function resolvePlaywrightPackage(searchDirs) {
+  const dirs = [...new Set((Array.isArray(searchDirs) ? searchDirs : [searchDirs]).filter(Boolean).map((d) => path.resolve(d)))];
+  let lastError;
+  for (const dir of dirs) {
+    try {
+      const require = createRequire(path.join(dir, 'package.json'));
+      return require.resolve('@playwright/test/package.json');
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError ?? new Error('@playwright/test could not be resolved');
+}
+
+/**
+ * Path of Playwright's CLI as installed for the repository.
+ * Accepts either a single `appDir` (legacy) or `(appDir, searchDirs)` for monorepos.
+ */
+export function playwrightCli(appDir, searchDirs = []) {
+  const pkgPath = resolvePlaywrightPackage([...searchDirs, appDir]);
+  return path.join(path.dirname(pkgPath), 'cli.js');
 }

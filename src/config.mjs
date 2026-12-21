@@ -1,19 +1,20 @@
-// The repository's shardstack config: where the app, Supabase and Playwright live, how to build and
-// start the app, and which environment a shard server gets. Everything the harness needs to know about
-// a repository comes from here; nothing about any one application is built into the package.
-import { existsSync } from 'node:fs';
+// The repository's shardstack config: where the app, database and Playwright live, how to build,
+// migrate, seed and start the app, and which environment a shard server gets. Everything the harness
+// needs to know about a repository comes from here; nothing about any one application is built in.
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { getProvider, PROVIDER_NAMES } from './providers/index.mjs';
+import { DEFAULT_EXCLUDES } from './providers/supabase.mjs';
 
 export const CONFIG_FILES = ['shardstack.config.ts', 'shardstack.config.mts', 'shardstack.config.mjs', 'shardstack.config.js', 'shardstack.config.json'];
-
-/** Supabase services an E2E suite rarely needs; excluding them saves memory per shard. */
-export const DEFAULT_EXCLUDES = ['studio', 'imgproxy', 'edge-runtime', 'logflare', 'vector', 'realtime'];
+export { DEFAULT_EXCLUDES };
 
 export const DEFAULTS = Object.freeze({
   app: { dir: '.', framework: 'next', build: 'next build', start: 'next start --hostname 127.0.0.1 --port {port}', readyPath: '/', readyTimeoutSec: 120 },
   supabase: { dir: 'supabase', exclude: DEFAULT_EXCLUDES, isolateNetwork: true },
   playwright: { config: 'playwright.config.ts', shardConfig: null },
+  migrate: null,
   seed: null,
   ports: { app: 3100, supabase: 24000, step: 10 },
   shards: { max: 8, perShard: { ramGiB: 1.5, cpuThreads: 2.5, diskGiB: 0.6 }, reserve: { ramGiB: 4, diskGiB: 3 } },
@@ -41,28 +42,107 @@ export function merge(base, over) {
 export class ConfigError extends Error {}
 
 /**
+ * Resolves the active database provider and normalized `database` / `ports` / `shards.perShard`
+ * sections without breaking legacy `supabase` / `ports.supabase` configs.
+ */
+function normalizeProviderConfig(c, rawUser = null) {
+  const problems = [];
+  const hasUserDb = rawUser && rawUser.database !== undefined;
+  const hasUserSupabase = rawUser && rawUser.supabase !== undefined;
+  if (hasUserDb && hasUserSupabase) {
+    problems.push('specify either database or supabase, not both');
+  }
+  const hasUserPortDb = rawUser?.ports?.database !== undefined;
+  const hasUserPortSb = rawUser?.ports?.supabase !== undefined;
+  if (hasUserPortDb && hasUserPortSb) {
+    problems.push('specify either ports.database or ports.supabase, not both');
+  }
+
+  let providerName = 'supabase';
+  if (c.database !== undefined) {
+    if (!isObject(c.database)) {
+      problems.push('database must be an object with a provider field');
+      return { provider: null, database: c.database, ports: c.ports, problems };
+    }
+    if (typeof c.database.provider !== 'string' || !c.database.provider.trim()) {
+      problems.push(`database.provider must be one of: ${PROVIDER_NAMES.join(', ')}`);
+      return { provider: null, database: c.database, ports: c.ports, problems };
+    }
+    providerName = c.database.provider;
+  }
+
+  const provider = getProvider(providerName);
+  if (!provider) {
+    problems.push(`database.provider "${providerName}" is not supported (supported: ${PROVIDER_NAMES.join(', ')})`);
+    return { provider: null, database: c.database, ports: c.ports, problems };
+  }
+
+  const rawDb = c.database !== undefined ? c.database : (providerName === 'supabase' ? c.supabase : {});
+  const database = merge(structuredClone(provider.defaultConfig), isObject(rawDb) ? rawDb : {});
+  database.provider = providerName;
+
+  const userPorts = rawUser?.ports ?? {};
+  const ports = { ...c.ports };
+  if (providerName === 'supabase') {
+    const basePort = hasUserPortDb ? userPorts.database : (c.ports?.database ?? c.ports?.supabase ?? provider.defaultPorts.database);
+    ports.database = basePort;
+    ports.supabase = basePort;
+    ports.step = (rawUser && userPorts.step !== undefined) ? userPorts.step : (c.ports?.step ?? provider.defaultPorts.step);
+  } else {
+    const basePort = hasUserPortDb ? userPorts.database
+      : hasUserPortSb ? userPorts.supabase
+      : (c.ports?.database ?? provider.defaultPorts.database);
+    ports.database = basePort;
+    ports.step = (rawUser && userPorts.step !== undefined) ? userPorts.step
+      : (!rawUser && c.ports?.step !== undefined && c.ports?.database !== undefined) ? c.ports.step
+      : provider.defaultPorts.step;
+  }
+
+  return { provider, database, ports, problems };
+}
+
+/**
  * Checks a merged config and returns a list of problems (empty when valid).
  * @param {any} c
+ * @param {any} [rawUser]
  */
-export function validate(c) {
-  const problems = [];
+export function validate(c, rawUser = null) {
+  const { provider, database, ports, problems } = normalizeProviderConfig(c, rawUser);
   const str = (value, name) => { if (typeof value !== 'string' || !value.trim()) problems.push(`${name} must be a non-empty string`); };
   const int = (value, name, min, max) => { if (!Number.isInteger(value) || value < min || value > max) problems.push(`${name} must be an integer between ${min} and ${max}`); };
+
   str(c.app?.dir, 'app.dir');
   if (!['next', 'custom'].includes(c.app?.framework)) problems.push(`app.framework must be "next" or "custom"`);
-  str(c.app?.build, 'app.build');
+  if (c.app?.build === null) {
+    if (c.app?.framework !== 'custom') problems.push('app.build may only be null when app.framework is "custom"');
+  } else {
+    str(c.app?.build, 'app.build');
+  }
   str(c.app?.start, 'app.start');
   if (typeof c.app?.start === 'string' && !c.app.start.includes('{port}')) problems.push('app.start must contain {port}, where the shard\'s app port goes');
+  if (c.app?.build === null && typeof c.app?.start === 'string' && c.app.start.includes('{buildDir}')) {
+    problems.push('app.start cannot use {buildDir} when app.build is null');
+  }
   if (typeof c.app?.readyPath !== 'string' || !c.app.readyPath.startsWith('/')) problems.push('app.readyPath must start with "/"');
-  str(c.supabase?.dir, 'supabase.dir');
-  if (!Array.isArray(c.supabase?.exclude)) problems.push('supabase.exclude must be an array of service names');
+  int(c.app?.readyTimeoutSec, 'app.readyTimeoutSec', 1, 3600);
+
+  if (provider) {
+    const prefix = c.database !== undefined ? 'database' : 'supabase';
+    provider.validateConfig(database, problems, prefix);
+  }
+
   str(c.playwright?.config, 'playwright.config');
   if (c.playwright?.shardConfig !== null && typeof c.playwright?.shardConfig !== 'string') problems.push('playwright.shardConfig must be a path or null');
-  if (c.seed !== null && typeof c.seed !== 'string') problems.push('seed must be a command string or null');
-  int(c.ports?.app, 'ports.app', 1024, 65000);
-  int(c.ports?.supabase, 'ports.supabase', 1024, 64000);
-  int(c.ports?.step, 'ports.step', 10, 100);
+  if (c.migrate !== null && (typeof c.migrate !== 'string' || !c.migrate.trim())) problems.push('migrate must be a non-empty command string or null');
+  if (c.seed !== null && (typeof c.seed !== 'string' || !c.seed.trim())) problems.push('seed must be a non-empty command string or null');
+
+  int(ports?.app, 'ports.app', 1024, 65000);
+  const minStep = provider?.defaultPorts.minStep ?? 10;
+  const dbPortName = (rawUser?.ports?.supabase !== undefined && rawUser?.ports?.database === undefined) ? 'ports.supabase' : 'ports.database';
+  int(ports?.database, dbPortName, 1024, 64000);
+  int(ports?.step, 'ports.step', minStep, 100);
   int(c.shards?.max, 'shards.max', 1, 32);
+
   if (!isObject(c.env) || Object.values(c.env).some((v) => typeof v !== 'string')) problems.push('env must map variable names to strings');
   if (!['reason', 'file'].includes(c.skips)) problems.push('skips must be "reason" or "file"');
   for (const key of ['allowHosts', 'passEnv', 'forbidEnv']) if (!Array.isArray(c.safety?.[key])) problems.push(`safety.${key} must be an array`);
@@ -70,11 +150,16 @@ export function validate(c) {
     problems.push('temperatureGuard.maxC must be 0 (off) or between 60 and 110');
   }
   int(c.timeoutMin, 'timeoutMin', 1, 24 * 60);
-  // A shard's Supabase block is `step` ports wide; app ports must not fall inside any block.
-  if (Number.isInteger(c.ports?.app) && Number.isInteger(c.ports?.supabase) && Number.isInteger(c.ports?.step) && Number.isInteger(c.shards?.max)) {
-    const lo = c.ports.supabase + c.ports.step;
-    const hi = c.ports.supabase + c.ports.step * (c.shards.max + 1);
-    if (c.ports.app + c.shards.max >= lo && c.ports.app + 1 < hi) problems.push('ports.app overlaps the Supabase port range of the shards');
+
+  if (provider && Number.isInteger(ports?.app) && Number.isInteger(ports?.database) && Number.isInteger(ports?.step) && Number.isInteger(c.shards?.max)) {
+    const [lo, hi] = provider.portRange(ports, c.shards.max);
+    const appLo = ports.app + 1;
+    const appHi = ports.app + c.shards.max;
+    if (appHi >= lo && appLo <= hi) {
+      problems.push(`ports.app overlaps the ${provider.name} port range of the shards (${lo}..${hi})`);
+    }
+    if (hi > 65535) problems.push(`${provider.name} port range exceeds 65535 (${lo}..${hi}); lower ports.database, ports.step or shards.max`);
+    if (appHi > 65535) problems.push(`ports.app range exceeds 65535 (${appLo}..${appHi})`);
   }
   return problems;
 }
@@ -94,8 +179,12 @@ export async function loadConfig(root) {
   if (!file) throw new ConfigError(`no shardstack config in ${root}: run "npx shardstack init" first`);
   let user;
   try {
-    const mod = await import(pathToFileURL(file).href);
-    user = mod.default ?? mod;
+    if (file.endsWith('.json')) {
+      user = JSON.parse(readFileSync(file, 'utf8'));
+    } else {
+      const mod = await import(pathToFileURL(file).href);
+      user = mod.default ?? mod;
+    }
   } catch (error) {
     const hint = /\.m?ts$/.test(file) && /Unknown file extension|ERR_UNKNOWN_FILE_EXTENSION/.test(String(error)) ? ' (TypeScript configs need Node 22.18 or newer)' : '';
     throw new ConfigError(`could not load ${path.basename(file)}${hint}: ${error.message}`);
@@ -112,18 +201,35 @@ export function defaultShardConfig(baseConfig) {
 
 /** Merges a user config with the defaults, validates it and adds absolute paths. */
 export function resolveConfig(root, user, file = null) {
-  const config = merge(structuredClone(DEFAULTS), isObject(user) ? user : {});
-  const problems = validate(config);
+  const rawUser = isObject(user) ? user : {};
+  const config = merge(structuredClone(DEFAULTS), rawUser);
+  const problems = validate(config, rawUser);
   if (problems.length) throw new ConfigError(`invalid shardstack config${file ? ` (${path.basename(file)})` : ''}:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
+
+  const { provider, database, ports } = normalizeProviderConfig(config, rawUser);
+  const shards = {
+    ...config.shards,
+    perShard: rawUser.shards?.perShard
+      ? merge(structuredClone(provider.defaultPerShard), rawUser.shards.perShard)
+      : structuredClone(provider.defaultPerShard),
+  };
+
   const appDir = path.resolve(root, config.app.dir);
+  const playwrightConfig = path.resolve(root, config.playwright.config);
+  const providerPaths = provider.resolvePaths(root, database);
+
   return {
     ...config,
+    database,
+    supabase: provider.name === 'supabase' ? { dir: database.dir, exclude: database.exclude, isolateNetwork: database.isolateNetwork } : config.supabase,
+    ports,
+    shards,
     file,
     root,
     paths: {
       app: appDir,
-      supabase: path.resolve(root, config.supabase.dir),
-      playwrightConfig: path.resolve(root, config.playwright.config),
+      ...providerPaths,
+      playwrightConfig,
       playwrightShardConfig: path.resolve(root, config.playwright.shardConfig ?? defaultShardConfig(config.playwright.config)),
       out: path.resolve(root, config.outDir),
       builds: path.join(appDir, '.shardstack-build'),
