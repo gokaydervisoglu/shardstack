@@ -6,6 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { getProvider, PROVIDER_NAMES } from './providers/index.mjs';
 import { DEFAULT_EXCLUDES } from './providers/supabase.mjs';
+import { normalizeRunner, validateRunner } from './runners/index.mjs';
 import { publishedServiceNames, servicePortRange, validateNetworkAndServices } from './services.mjs';
 
 export const CONFIG_FILES = ['shardstack.config.ts', 'shardstack.config.mts', 'shardstack.config.mjs', 'shardstack.config.js', 'shardstack.config.json'];
@@ -16,6 +17,7 @@ export const DEFAULTS = Object.freeze({
   supabase: { dir: 'supabase', exclude: DEFAULT_EXCLUDES, isolateNetwork: true },
   network: { internal: false, dbAlias: 'db' },
   services: {},
+  runner: { type: 'playwright' },
   playwright: { config: 'playwright.config.ts', shardConfig: null },
   migrate: null,
   seed: null,
@@ -121,10 +123,14 @@ export function validate(c, rawUser = null) {
   } else {
     str(c.app?.build, 'app.build');
   }
-  str(c.app?.start, 'app.start');
-  if (typeof c.app?.start === 'string' && !c.app.start.includes('{port}')) problems.push('app.start must contain {port}, where the shard\'s app port goes');
-  if (c.app?.build === null && typeof c.app?.start === 'string' && c.app.start.includes('{buildDir}')) {
-    problems.push('app.start cannot use {buildDir} when app.build is null');
+  if (c.app?.start === null) {
+    if (c.app?.framework !== 'custom') problems.push('app.start may only be null when app.framework is "custom"');
+  } else {
+    str(c.app?.start, 'app.start');
+    if (typeof c.app?.start === 'string' && !c.app.start.includes('{port}')) problems.push('app.start must contain {port}, where the shard\'s app port goes');
+    if (c.app?.build === null && typeof c.app?.start === 'string' && c.app.start.includes('{buildDir}')) {
+      problems.push('app.start cannot use {buildDir} when app.build is null');
+    }
   }
   if (typeof c.app?.readyPath !== 'string' || !c.app.readyPath.startsWith('/')) problems.push('app.readyPath must start with "/"');
   int(c.app?.readyTimeoutSec, 'app.readyTimeoutSec', 1, 3600);
@@ -134,9 +140,13 @@ export function validate(c, rawUser = null) {
     provider.validateConfig(database, problems, prefix);
   }
   validateNetworkAndServices(c, rawUser, problems);
+  validateRunner(c.runner, problems);
 
-  str(c.playwright?.config, 'playwright.config');
-  if (c.playwright?.shardConfig !== null && typeof c.playwright?.shardConfig !== 'string') problems.push('playwright.shardConfig must be a path or null');
+  const runnerType = c.runner?.type ?? 'playwright';
+  if (runnerType === 'playwright') {
+    str(c.playwright?.config, 'playwright.config');
+    if (c.playwright?.shardConfig !== null && typeof c.playwright?.shardConfig !== 'string') problems.push('playwright.shardConfig must be a path or null');
+  }
   if (c.migrate !== null && (typeof c.migrate !== 'string' || !c.migrate.trim())) problems.push('migrate must be a non-empty command string or null');
   if (c.seed !== null && (typeof c.seed !== 'string' || !c.seed.trim())) problems.push('seed must be a non-empty command string or null');
 
@@ -160,18 +170,19 @@ export function validate(c, rawUser = null) {
 
   if (provider && Number.isInteger(ports?.app) && Number.isInteger(ports?.database) && Number.isInteger(ports?.step) && Number.isInteger(c.shards?.max)) {
     const [lo, hi] = provider.portRange(ports, c.shards.max);
+    const hasAppServer = c.app?.start !== null;
     const appLo = ports.app + 1;
     const appHi = ports.app + c.shards.max;
-    if (appHi >= lo && appLo <= hi) {
+    if (hasAppServer && appHi >= lo && appLo <= hi) {
       problems.push(`ports.app overlaps the ${provider.name} port range of the shards (${lo}..${hi})`);
     }
     if (hi > 65535) problems.push(`${provider.name} port range exceeds 65535 (${lo}..${hi}); lower ports.database, ports.step or shards.max`);
-    if (appHi > 65535) problems.push(`ports.app range exceeds 65535 (${appLo}..${appHi})`);
+    if (hasAppServer && appHi > 65535) problems.push(`ports.app range exceeds 65535 (${appLo}..${appHi})`);
     const svcRange = servicePortRange(ports, c.services, c.shards.max);
     if (svcRange) {
       const [sLo, sHi] = svcRange;
       if (sHi > 65535) problems.push(`ports.services range exceeds 65535 (${sLo}..${sHi})`);
-      if (sHi >= appLo && sLo <= appHi) problems.push(`ports.services (${sLo}..${sHi}) overlaps ports.app (${appLo}..${appHi})`);
+      if (hasAppServer && sHi >= appLo && sLo <= appHi) problems.push(`ports.services (${sLo}..${sHi}) overlaps ports.app (${appLo}..${appHi})`);
       if (sHi >= lo && sLo <= hi) problems.push(`ports.services (${sLo}..${sHi}) overlaps ${provider.name} port range (${lo}..${hi})`);
     }
   }
@@ -229,12 +240,15 @@ export function resolveConfig(root, user, file = null) {
   };
 
   const appDir = path.resolve(root, config.app.dir);
-  const playwrightConfig = path.resolve(root, config.playwright.config);
+  const runner = normalizeRunner(config.runner);
+  const pwConfigRel = typeof config.playwright?.config === 'string' ? config.playwright.config : 'playwright.config.ts';
+  const playwrightConfig = path.resolve(root, pwConfigRel);
   const providerPaths = provider.resolvePaths(root, database);
 
   return {
     ...config,
     database,
+    runner,
     supabase: provider.name === 'supabase' ? { dir: database.dir, exclude: database.exclude, isolateNetwork: database.isolateNetwork } : config.supabase,
     ports,
     shards,
@@ -243,8 +257,9 @@ export function resolveConfig(root, user, file = null) {
     paths: {
       app: appDir,
       ...providerPaths,
+      runnerDir: runner.dir ? path.resolve(root, runner.dir) : null,
       playwrightConfig,
-      playwrightShardConfig: path.resolve(root, config.playwright.shardConfig ?? defaultShardConfig(config.playwright.config)),
+      playwrightShardConfig: path.resolve(root, config.playwright?.shardConfig ?? defaultShardConfig(pwConfigRel)),
       out: path.resolve(root, config.outDir),
       builds: path.join(appDir, '.shardstack-build'),
     },

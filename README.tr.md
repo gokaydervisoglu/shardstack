@@ -232,6 +232,7 @@ export default defineConfig({
 `env`, `migrate`, `seed`, `app.build` ve `app.start` alanlarında kullanılabilen placeholder'lar:
 - Genel veritabanı: `{db.url}`, `{db.host}`, `{db.port}`, `{db.name}`, `{db.user}`, `{db.password}`, `{db.rootPassword}` (MySQL/MariaDB için), `{db.container}`, `{db.network}`
 - İç ağ ve sidecar servisler: `{network.internal}`, `{service.<name>.container}`, `{service.<name>.port}`, `{service.<name>.url}`
+- Test çalıştırıcıları: varsayılan `runner: { type: 'playwright' }`; ayrıca `{ type: 'node-test', dir, pattern, concurrency }` ve `{ type: 'command', command, dir, pattern }` desteklenir (yalnızca veritabanı testleri için `app.start: null` kullanılabilir)
 - Supabase: `{supabase.url}`, `{supabase.dbUrl}`, `{supabase.anonKey}`, `{supabase.serviceRoleKey}`, `{supabase.publishableKey}`, `{supabase.secretKey}`, `{supabase.jwtSecret}`, `{supabase.mailUrl}`
 - Shard ve uygulama: `{app.url}`, `{app.port}`, `{port}`, `{buildDir}`, `{shard.index}`, `{shard.total}`, `{run.id}`
 

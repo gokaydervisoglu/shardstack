@@ -3,8 +3,8 @@
 import { checkDocker, checkEnv, checkFiles, checkNode, checkPlatform, checkProviderTools, checkResources, failed } from '../checks.mjs';
 import { loadConfig } from '../config.mjs';
 import { baseEnv, dryPlaceholders, fillEnv, hardcodedAddresses } from '../env.mjs';
-import { listTests } from '../inventory.mjs';
 import { findAllStale, getProvider } from '../providers/index.mjs';
+import { listSuite } from '../runners/index.mjs';
 import { liveRunIds } from '../state.mjs';
 import { MARK, bold, dim, green, red, say } from '../ui.mjs';
 import { readFileSync } from 'node:fs';
@@ -15,7 +15,7 @@ export async function doctorCommand({ root }) {
   let config;
   try {
     config = await loadConfig(root);
-    checks.push({ name: 'Config', level: 'pass', detail: `${path.relative(root, config.file)} (${config.database.provider})` });
+    checks.push({ name: 'Config', level: 'pass', detail: `${path.relative(root, config.file)} (${config.database.provider}, ${config.runner.type})` });
   } catch (error) {
     checks.push({ name: 'Config', level: 'fail', detail: error.message });
     return report(checks);
@@ -42,14 +42,16 @@ export async function doctorCommand({ root }) {
 async function suiteChecks(config, provider, env) {
   try {
     const pwDir = path.dirname(config.paths.playwrightConfig);
-    const { tests, support, testDirs } = await listTests({
-      appDir: config.paths.app,
-      shardConfig: config.paths.playwrightShardConfig,
-      searchDirs: [pwDir, config.paths.app, config.root],
+    const { tests, support, testDirs } = await listSuite(config, {
+      pwSearchDirs: [pwDir, config.paths.app, config.root],
       env: { ...env, ...fillEnv(config.env, dryPlaceholders(config, provider)) },
     });
     const files = [...new Set(tests.map((t) => t.file))];
-    const where = new Map(tests.map((t) => [t.file, path.join(testDirs[t.project] ?? pwDir, t.file)]));
+    if (!tests.length) {
+      return [{ name: 'Suite', level: 'fail', detail: 'no test files found', fix: 'check runner.dir / runner.pattern or playwright.config testDir' }];
+    }
+    const defaultDir = config.paths.runnerDir ?? pwDir;
+    const where = new Map(tests.map((t) => [t.file, path.join(testDirs[t.project] ?? defaultDir, t.file)]));
     const out = [{ name: 'Suite', level: 'pass', detail: `${tests.length} tests in ${files.length} files${support.length ? `, support projects: ${support.join(', ')}` : ''}` }];
     const sources = {};
     for (const file of files) {

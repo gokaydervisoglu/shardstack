@@ -1,7 +1,7 @@
 // `shardstack run`: lists the suite, plans the shards, gives every shard its own database instance,
 // app build (when configured) and app server, runs Playwright in all of them at once, checks the
 // result and removes everything it started, also when the run fails or is interrupted.
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createBuildDir, removeBuilds, restoreNextEnv, snapshotNextEnv, startApp, stopApp, waitForApp } from '../build.mjs';
 import { checkDocker, checkEnv, checkFiles, checkNode, checkProviderTools, checkResources, failed } from '../checks.mjs';
@@ -9,13 +9,11 @@ import { loadConfig } from '../config.mjs';
 import { baseEnv, commandProblems, dotEnvProblems, dryPlaceholders, envProblems, fill, fillEnv, passEnvProblems, placeholders, redactSecrets, userPassEnvValues } from '../env.mjs';
 import { sourceFingerprint } from '../fingerprint.mjs';
 import { BUILD_DIR_ENV } from '../next.mjs';
-import { listTests } from '../inventory.mjs';
 import { filesByProject, layoutShards, planShards, selectFiles } from '../plan.mjs';
 import { checkPortFree, cpuTemperatureC, exited, startTree, stopTree } from '../platform.mjs';
-import { ENV, playwrightCli } from '../playwright.mjs';
-import { run as runProcess } from '../proc.mjs';
 import { findAllStale, getProvider, removeAllStale } from '../providers/index.mjs';
 import { evaluate, timingsFrom } from '../report.mjs';
+import { listSuite, mergeRunnerReports, runShardTests } from '../runners/index.mjs';
 import { needsInternalNetwork, startShardServices, stopShardServices } from '../services.mjs';
 import { acquireLock, liveRunIds, newRunId, readSkips, readTimings, registerRun, saveTimings, writeJson } from '../state.mjs';
 import { MARK, bold, dim, green, red, say, seconds, shardLine, yellow } from '../ui.mjs';
@@ -45,16 +43,14 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   }
 
   // 2. The suite and the plan.
-  const listing = await listTests({
-    appDir,
-    shardConfig: config.paths.playwrightShardConfig,
-    searchDirs: pwSearchDirs,
+  const listing = await listSuite(config, {
+    pwSearchDirs,
     env: { ...env0, ...fillEnv(config.env, dryPlaceholders(config, provider)) },
   });
   const support = new Set(listing.support);
   const all = listing.tests.filter((t) => !support.has(t.project));
   const tests = selectFiles(all, files);
-  if (!tests.length) { say(yellow('No tests to run.')); return 0; }
+  if (!tests.length) { say(red('✗ No tests matched. Check runner.dir / runner.pattern or --files.')); return 2; }
   const groups = new Set(tests.map((t) => `${t.project}\u0000${t.file}`)).size;
   const { count: capacity } = requested ? { count: requested } : await checkResources(config, root);
   const count = Math.max(1, Math.min(requested ?? capacity, groups, config.shards.max));
@@ -139,7 +135,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   if (aborted) verdict.problems.unshift({ code: 'RUN_ABORTED', detail: aborted });
   if (aborted) { verdict.exitCode = 2; verdict.ok = false; }
   if (results.every((r) => r.report) && !aborted) saveTimings(config.paths.out, timingsFrom(results), all.map((t) => t.key));
-  const htmlReport = await mergeReports({ appDir, pwSearchDirs, runDir, env: env0 });
+  const htmlReport = await mergeRunnerReports(config, { appDir, pwSearchDirs, runDir, env: env0 });
   const summary = { runId, provider: provider.name, startedAt: new Date(started).toISOString(), durationMs: Date.now() - started, shards: count, ...verdict, htmlReport };
   writeJson(path.join(runDir, 'summary.json'), summary);
   writeJson(path.join(config.paths.out, 'last-run.json'), summary);
@@ -256,25 +252,20 @@ async function runShard({ config, provider, pwSearchDirs, env0, runId, runDir, t
       });
     }
 
-    const filledStart = fill(config.app.start, commandValues);
-    const startProblems = commandProblems({ 'app.start': filledStart }, config.safety, shardContext);
-    if (startProblems.length) throw new Error(`unsafe start command: ${startProblems.join('; ')}`);
-    await checkPortFree(shard.web, '127.0.0.1');
-    server = track(startApp({ command: filledStart, appDir: config.paths.app, env, buildDir, logPath: log('app') }));
-    await step('app up', () => waitForApp(`${appUrl}${config.app.readyPath}`, { child: server, timeoutSec: config.app.readyTimeoutSec }));
-    const reportJson = path.join(dir, 'report.json');
-    const pwEnv = {
-      ...env,
-      [ENV.files]: JSON.stringify(files), [ENV.appUrl]: appUrl, [ENV.outputDir]: path.join(dir, 'test-results'),
-      [ENV.reportJson]: reportJson, [ENV.blobDir]: path.join(runDir, 'blob'), [ENV.runId]: runId,
-      [ENV.index]: String(shard.index), [ENV.total]: String(total), PLAYWRIGHT_HTML_OPEN: 'never',
-    };
-    const cli = playwrightCli(config.paths.app, pwSearchDirs);
-    const command = [process.execPath, cli, 'test', '-c', config.paths.playwrightShardConfig].map(quote).join(' ');
-    result.exitCode = await step('tests done', () => exited(track(startTree(command, { cwd: config.paths.app, env: pwEnv, logPath: log('playwright') }))));
-    if (existsSync(reportJson)) {
-      try { result.report = JSON.parse(readFileSync(reportJson, 'utf8')); } catch { result.setupError = `report.json of shard ${shard.index} is not valid JSON`; }
+    if (config.app.start !== null) {
+      const filledStart = fill(config.app.start, commandValues);
+      const startProblems = commandProblems({ 'app.start': filledStart }, config.safety, shardContext);
+      if (startProblems.length) throw new Error(`unsafe start command: ${startProblems.join('; ')}`);
+      await checkPortFree(shard.web, '127.0.0.1');
+      server = track(startApp({ command: filledStart, appDir: config.paths.app, env, buildDir, logPath: log('app') }));
+      await step('app up', () => waitForApp(`${appUrl}${config.app.readyPath}`, { child: server, timeoutSec: config.app.readyTimeoutSec }));
     }
+    const outcome = await step('tests done', () => runShardTests(config, {
+      shard, total, runId, runDir, shardDir: dir, files, appUrl, env, pwSearchDirs, values: commandValues, shardContext, track, log, secrets: shardSecrets,
+    }));
+    result.exitCode = outcome.exitCode;
+    result.report = outcome.report;
+    if (outcome.setupError) result.setupError = outcome.setupError;
   } catch (error) {
     if (isAborted()) {
       result.setupError = 'stopped with the run';
@@ -288,18 +279,6 @@ async function runShard({ config, provider, pwSearchDirs, env0, runId, runDir, t
     if (server) await stopApp(server);
   }
   return result;
-}
-
-const quote = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `"${arg.replace(/(["\\$`])/g, '\\$1')}"`);
-
-async function mergeReports({ appDir, pwSearchDirs, runDir, env }) {
-  const blobDir = path.join(runDir, 'blob');
-  if (!existsSync(blobDir) || !readdirSync(blobDir).length) return null;
-  const out = path.join(runDir, 'html-report');
-  const r = await runProcess(process.execPath, [playwrightCli(appDir, pwSearchDirs), 'merge-reports', '--reporter', 'html', blobDir], {
-    cwd: appDir, env: { ...env, PLAYWRIGHT_HTML_OUTPUT_DIR: out, PLAYWRIGHT_HTML_REPORT: out, PLAYWRIGHT_HTML_OPEN: 'never' }, timeoutMs: 5 * 60000,
-  });
-  return r.code === 0 && existsSync(path.join(out, 'index.html')) ? path.join(out, 'index.html') : null;
 }
 
 function pruneRuns(runsDir) {
