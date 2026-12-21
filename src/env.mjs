@@ -4,6 +4,7 @@
 // process environment is never passed through whole, only the names the config allows.
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { layoutServicePorts, servicePlaceholders } from './services.mjs';
 
 /** Names every child process needs to work at all; always passed through. */
 export const BASE_PASS = Object.freeze(['PATH', 'Path', 'PATHEXT', 'HOME', 'USERPROFILE', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'ComSpec', 'LANG', 'LC_ALL', 'TZ', 'TERM',
@@ -42,7 +43,13 @@ export function placeholders(shard, stack, run, provider = null, config = null) 
     'shard.total': String(run.total),
     'run.id': run.runId,
   };
-  if (provider) return { ...base, ...provider.placeholders(shard, stack, config) };
+  if (provider) {
+    return {
+      ...base,
+      ...provider.placeholders(shard, stack, config),
+      ...(config ? servicePlaceholders(shard, config) : {}),
+    };
+  }
   return {
     ...base,
     'supabase.url': stack.url, 'supabase.dbUrl': stack.dbUrl, 'supabase.anonKey': stack.anonKey,
@@ -565,7 +572,12 @@ export function dryPlaceholders(portsOrConfig, provider = null) {
   if (provider) {
     const config = portsOrConfig;
     const ports = config.ports ?? portsOrConfig;
-    const shard = { index: 1, projectId: 'ss_dryrun00_1', web: ports.app + 1, ...provider.layoutPorts(1, ports) };
+    const svcPorts = layoutServicePorts(1, ports, config.services);
+    const shard = {
+      index: 1, projectId: 'ss_dryrun00_1', web: ports.app + 1,
+      ...provider.layoutPorts(1, ports),
+      ...(Object.keys(svcPorts).length ? { services: svcPorts } : {}),
+    };
     const creds = provider.dryCredentials(shard, config);
     return placeholders(shard, creds, { runId: 'dryrun00', total: 1 }, provider, config);
   }

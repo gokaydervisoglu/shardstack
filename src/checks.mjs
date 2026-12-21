@@ -9,6 +9,7 @@ import { resolvePlaywrightPackage } from './playwright.mjs';
 import { run } from './proc.mjs';
 import { getProvider } from './providers/index.mjs';
 import { MIN_SUPABASE_CLI, supabaseProvider } from './providers/supabase.mjs';
+import { needsInternalNetwork } from './services.mjs';
 
 export const MIN_NODE = '22.18.0';
 export { MIN_SUPABASE_CLI };
@@ -74,7 +75,12 @@ export async function checkSupabaseCli(env, cwd) {
 
 export async function checkProviderTools(config, env, cwd) {
   const provider = getProvider(config.database.provider);
-  return provider.checkTools(env, cwd, config);
+  const out = [...(await provider.checkTools(env, cwd, config))];
+  for (const [name, svc] of Object.entries(config.services ?? {})) {
+    const cached = await run('docker', ['image', 'inspect', svc.image], { env, timeoutMs: 10000 });
+    out.push(pass(`Sidecar ${name}`, `${svc.image} (${svc.network ?? 'bridge'}${cached.code === 0 ? ', cached' : ', will pull on run'})`));
+  }
+  return out;
 }
 
 export function checkFiles(config) {
@@ -109,11 +115,13 @@ export function checkFiles(config) {
 
 export function checkEnv(config, parentEnv = process.env) {
   const provider = getProvider(config.database.provider);
-  const dryShard = layoutShards(1, 'dryrun00', config.ports, provider)[0];
+  const dryShard = layoutShards(1, 'dryrun00', config.ports, provider, config.services)[0];
   const values = dryPlaceholders(config, provider);
   const commandValues = config.app.build !== null ? { ...values, buildDir: path.join(config.paths.builds, 'dryrun00', 'shard-1') } : values;
   let filled;
   let filledCommands;
+  const serviceEnvs = {};
+  const serviceCommands = {};
   try {
     filled = fillEnv(config.env, values);
     filledCommands = {
@@ -122,19 +130,31 @@ export function checkEnv(config, parentEnv = process.env) {
       'app.build': config.app.build !== null ? fill(config.app.build, commandValues) : null,
       'app.start': fill(config.app.start, commandValues),
     };
+    for (const [name, svc] of Object.entries(config.services ?? {})) {
+      if (svc.env) serviceEnvs[name] = fillEnv(svc.env, values);
+      if (Array.isArray(svc.command) && svc.command.length) {
+        serviceCommands[`services.${name}.command`] = svc.command.map((a) => fill(a, values)).join(' ');
+      }
+    }
   } catch (error) {
     return fail('Shard env', error.message, 'fix the placeholder in the shardstack config');
   }
+  const dbContainers = [...(provider.shardDbContainers?.(dryShard) ?? [])];
+  if (needsInternalNetwork(config) && dbContainers.length) {
+    dbContainers.push({ host: config.network?.dbAlias || 'db', ports: dbContainers[0].ports });
+  }
   const shardContext = {
     dbPorts: provider.allowedDbPorts(dryShard),
-    dbContainers: provider.shardDbContainers?.(dryShard) ?? [],
+    dbContainers,
   };
   const effectiveEnv = { ...userPassEnvValues(parentEnv, config.safety.passEnv, filled), ...filled };
   const scanDirs = [config.root, config.paths.app, path.dirname(config.paths.playwrightConfig)];
   const problems = [
     ...passEnvProblems(config.safety.passEnv, config.env, config.safety),
     ...envProblems(effectiveEnv, config.safety, shardContext),
-    ...commandProblems(filledCommands, config.safety, shardContext),
+    ...commandProblems({ ...filledCommands, ...serviceCommands }, config.safety, shardContext),
+    ...Object.entries(serviceEnvs).flatMap(([name, envMap]) =>
+      envProblems(envMap, config.safety, shardContext).map((p) => `services.${name}.env: ${p}`)),
     ...dotEnvProblems(scanDirs, config.env, config.safety, shardContext, config.root),
   ];
   if (problems.length) return fail('Shard env', problems.join('; '), provider.envHint);

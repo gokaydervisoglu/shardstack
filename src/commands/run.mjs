@@ -16,6 +16,7 @@ import { ENV, playwrightCli } from '../playwright.mjs';
 import { run as runProcess } from '../proc.mjs';
 import { findAllStale, getProvider, removeAllStale } from '../providers/index.mjs';
 import { evaluate, timingsFrom } from '../report.mjs';
+import { needsInternalNetwork, startShardServices, stopShardServices } from '../services.mjs';
 import { acquireLock, liveRunIds, newRunId, readSkips, readTimings, registerRun, saveTimings, writeJson } from '../state.mjs';
 import { MARK, bold, dim, green, red, say, seconds, shardLine, yellow } from '../ui.mjs';
 
@@ -60,7 +61,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   const timings = readTimings(config.paths.out);
   const plan = planShards(tests, timings, count);
   const runId = newRunId();
-  const layout = layoutShards(count, runId, config.ports, provider);
+  const layout = layoutShards(count, runId, config.ports, provider, config.services);
   say(`${bold('shardstack')} ${dim(`run ${runId}`)}: ${tests.length} tests in ${groups} spec files, ${count} shard${count === 1 ? '' : 's'}` +
     `${requested ? '' : dim(` (machine allows ${capacity})`)}${plan.untimed ? dim(`, ${plan.untimed} without a recorded time`) : ''}`);
   for (const s of plan.shards) {
@@ -115,7 +116,10 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     say(dim('Cleaning up…'));
     await Promise.all([...children].map((c) => stopTree(c, { graceMs: 5000 })));
     await Promise.all([...stacks].map(async ({ shard, workdir }) => {
-      try { await provider.remove(shard, { workdir, env: env0 }); } catch (error) { say(yellow(`  shard ${shard.index}: cleanup incomplete (${redactSecrets(error.message)}); "npx shardstack clean" removes the rest`)); }
+      try {
+        stopShardServices(shard);
+        await provider.remove(shard, { workdir, env: env0 });
+      } catch (error) { say(yellow(`  shard ${shard.index}: cleanup incomplete (${redactSecrets(error.message)}); "npx shardstack clean" removes the rest`)); }
     }));
     if (config.app.build !== null) removeBuilds(appDir, runId);
     if (nextEnv) restoreNextEnv(nextEnv);
@@ -181,23 +185,46 @@ async function runShard({ config, provider, pwSearchDirs, env0, runId, runDir, t
     shardSecrets = [creds.password, creds.rootPassword, creds.serviceRoleKey, creds.secretKey, creds.jwtSecret].filter(Boolean);
     const values = placeholders(shard, creds, { runId, total }, provider, config);
     const shardEnv = fillEnv(config.env, values);
+    const dbContainers = [...(provider.shardDbContainers?.(shard) ?? [])];
+    if (needsInternalNetwork(config) && dbContainers.length) {
+      dbContainers.push({ host: config.network?.dbAlias || 'db', ports: dbContainers[0].ports });
+    }
     const shardContext = {
       dbPorts: provider.allowedDbPorts(shard),
-      dbContainers: provider.shardDbContainers?.(shard) ?? [],
+      dbContainers,
     };
     const effectiveEnv = { ...userPassEnvValues(env0, config.safety.passEnv, shardEnv), ...shardEnv };
     const preCommands = {
       migrate: config.migrate ? fill(config.migrate, values) : null,
       seed: config.seed ? fill(config.seed, values) : null,
     };
+    const serviceProblems = [];
+    for (const [name, svc] of Object.entries(config.services ?? {})) {
+      if (svc.env) {
+        for (const p of envProblems(fillEnv(svc.env, values), config.safety, shardContext)) {
+          serviceProblems.push(`services.${name}.env: ${p}`);
+        }
+      }
+      if (Array.isArray(svc.command) && svc.command.length) {
+        const cmd = svc.command.map((a) => fill(a, values)).join(' ');
+        serviceProblems.push(...commandProblems({ [`services.${name}.command`]: cmd }, config.safety, shardContext));
+      }
+    }
     const problems = [
       ...passEnvProblems(config.safety.passEnv, config.env, config.safety),
       ...envProblems(effectiveEnv, config.safety, shardContext),
       ...commandProblems(preCommands, config.safety, shardContext),
+      ...serviceProblems,
       ...dotEnvProblems(pwSearchDirs, config.env, config.safety, shardContext, config.root),
     ];
     if (problems.length) throw new Error(`unsafe shard env: ${problems.join('; ')}`);
     const env = { ...env0, ...shardEnv };
+
+    if (needsInternalNetwork(config) || Object.keys(config.services ?? {}).length) {
+      await step('services up', () => startShardServices(shard, {
+        config, values, fill, fillEnv, env: env0, isAborted, secrets: shardSecrets,
+      }));
+    }
 
     if (config.migrate) {
       await step('migrated', async () => {
