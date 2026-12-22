@@ -16,6 +16,7 @@
 - [Shard İzolasyonu ve Bağımsız Build Yapısı](#shard-i̇zolasyonu-ve-bağımsız-build-yapısı)
 - [Gereksinimler ve Kurulum](#gereksinimler-ve-kurulum)
 - [Hızlı Başlangıç](#hızlı-başlangıç)
+- [GitHub Action](#github-action)
 - [Playwright Entegrasyonu](#playwright-entegrasyonu)
 - [Next.js Entegrasyonu](#nextjs-entegrasyonu)
 - [Özel Framework Desteği ve Build Atlama](#özel-framework-desteği-ve-build-atlama)
@@ -151,6 +152,31 @@ npx shardstack run                           # testleri paralel shard'larda çal
 | `.gitignore` | `.shardstack/` ve `.shardstack-build/` klasörlerini hariç tutar |
 
 Mevcut `playwright.config.ts`, `next dev` ve normal `next build` davranışları değişmez.
+
+## GitHub Action
+
+ShardStack yapılandırması hazır ve npm kilit dosyasında `shardstack@0.4.0` bulunan bir projenin workflow’una bu işi ekleyin. GitHub’ın sunduğu Linux runner’ı veya Bash ve Docker kurulu güvenilir bir self-hosted Linux runner kullanın. Projenizin tarayıcılarını ve gerekiyorsa Supabase CLI’ı kurun. KVM veya benchmark kurulumu gerekmez.
+
+```yaml
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - uses: gokaydervisoglu/shardstack@action-v1.0.0
+        id: tests
+        with:
+          shards: '3'
+```
+
+Action projedeki CLI’ı çalıştırır ve GitHub Job Summary’ye sonuçları yazar. Alt dizin için `working-directory` ayarlayın ve bağımlılıkları aynı dizinde kurun. Bağımlılıklar henüz kurulmadıysa `install: 'true'` ile Action’ın `npm ci` çalıştırmasını sağlayabilirsiniz. Özel `outDir` kullanıyorsanız `out-dir` değerini eşleştirin. `files` ile virgülle ayrılmış spec adları verebilirsiniz.
+
+Çıktılar `exit-code`, `run-id`, `summary-path` ve mevcutsa `report-path` ile `shard-report` (shard metrikleri JSON dosyası) alanlarını içerir. Dosyaları ayrıca yüklemezseniz runner’da kalır. Ayrılmış Linux runner’larında `sample-host: 'true'` ile sistem genelindeki CPU ve RAM ölçümlerini `host-report` üzerinden alabilirsiniz.
 
 ## Playwright Entegrasyonu
 

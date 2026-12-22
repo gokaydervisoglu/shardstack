@@ -16,6 +16,7 @@ Parallel E2E test orchestration with isolated per-shard databases (**Supabase**,
 - [Shard Isolation & Independent Builds](#shard-isolation--independent-builds)
 - [Requirements & Installation](#requirements--installation)
 - [Quick Start](#quick-start)
+- [GitHub Action](#github-action)
 - [Playwright Integration](#playwright-integration)
 - [Next.js Integration](#nextjs-integration)
 - [Custom Frameworks & Skipping Per-Shard Builds](#custom-frameworks--skipping-per-shard-builds)
@@ -151,6 +152,31 @@ npx shardstack run                           # runs the suite in parallel shards
 | `.gitignore` | Ignores `.shardstack/` and `.shardstack-build/` |
 
 Your existing `playwright.config.ts`, `next dev`, and normal `next build` continue working unchanged.
+
+## GitHub Action
+
+Add this job to an existing workflow for a configured project with `shardstack@0.4.0` in its npm lockfile. Use a GitHub-hosted Linux runner or a trusted self-hosted Linux runner with Bash and Docker. Install the browsers your project uses and the Supabase CLI if needed. No KVM or benchmark setup is required.
+
+```yaml
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - uses: gokaydervisoglu/shardstack@action-v1.0.0
+        id: tests
+        with:
+          shards: '3'
+```
+
+The Action runs the local CLI and writes a GitHub Job Summary. For a subdirectory, set `working-directory` and run dependency setup there too. Use `install: 'true'` to let the Action run `npm ci` if dependencies are not already installed. Set `out-dir` to match a custom `outDir`. The optional `files` input takes comma-separated spec names.
+
+Outputs include `exit-code`, `run-id`, `summary-path`, and, when available, `report-path` and `shard-report` (shard metrics JSON). Files stay on the runner unless uploaded separately. On dedicated Linux runners, `sample-host: 'true'` adds `host-report` with system-wide CPU and memory measurements.
 
 ## Playwright Integration
 

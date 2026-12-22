@@ -1,0 +1,62 @@
+name: ShardStack
+description: Run the project's pinned ShardStack CLI and report isolated test shards
+inputs:
+  working-directory:
+    description: Project root containing the ShardStack configuration
+    default: '.'
+  shards:
+    description: Number of shards (empty uses the CLI's capacity estimate)
+    default: ''
+  files:
+    description: Comma-separated spec file names
+    default: ''
+  out-dir:
+    description: Must match outDir in shardstack.config
+    default: '.shardstack'
+  sample-host:
+    description: Collect Linux host metrics on a dedicated benchmark runner
+    default: 'false'
+  install:
+    description: Run npm ci in the project before testing
+    default: 'false'
+outputs:
+  exit-code:
+    description: CLI exit code
+    value: ${{ steps.run.outputs.exit-code }}
+  run-id:
+    description: Current run ID
+    value: ${{ steps.run.outputs.run-id }}
+  summary-path:
+    description: Absolute path to the current summary.json
+    value: ${{ steps.run.outputs.summary-path }}
+  report-path:
+    description: Directory containing the merged HTML report, when available
+    value: ${{ steps.run.outputs.report-path }}
+  host-report:
+    description: Optional Linux host measurements
+    value: ${{ steps.run.outputs.host-report }}
+  shard-report:
+    description: Sanitized shard metrics suitable for artifact upload
+    value: ${{ steps.run.outputs.shard-report }}
+runs:
+  using: composite
+  steps:
+    - if: inputs.install == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: npm ci
+    - id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_SHARDS: ${{ inputs.shards }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        SAMPLE_HOST: ${{ inputs.sample-host }}
+      run: |
+        if [[ "$SAMPLE_HOST" == "true" ]]; then
+          report="$(mktemp -d "$RUNNER_TEMP/shardstack.XXXXXXXX")/host.json"
+          echo "host-report=$report" >> "$GITHUB_OUTPUT"
+          exec node "$GITHUB_ACTION_PATH/action/sample.mjs" "$report" node "$GITHUB_ACTION_PATH/action/run.mjs"
+        fi
+        exec node "$GITHUB_ACTION_PATH/action/run.mjs"
