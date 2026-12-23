@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,7 +44,10 @@ for (const code of [0, 1, 2]) {
     else {
       assert.match(values, /run-id=abc12345/);
       assert.match(body, /25|20 \| 10/);
-      assert.ok(values.includes('shard-report=' + path.join(dir, 'shard-metrics.json')));
+      // macOS temporary directories can be symlinks. Compare the actual artifact paths.
+      const artifact = values.match(/^shard-report=(.+)$/m)?.[1];
+      assert.ok(artifact && path.isAbsolute(artifact));
+      assert.equal(realpathSync(artifact), realpathSync(path.join(dir, 'shard-metrics.json')));
     }
   });
 }
