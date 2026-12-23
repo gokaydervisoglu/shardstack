@@ -191,3 +191,75 @@ test('command runner writes manifest file and redacts secrets from failure tails
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+async function nodeCases(t, sources, args = []) {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'ss-cases-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const files = Object.keys(sources);
+  for (const [name, source] of Object.entries(sources)) writeFileSync(path.join(root, name), source);
+  const cfg = resolveConfig(root, {
+    app: { framework: 'custom', build: null, start: null }, database: { provider: 'mysql' },
+    runner: { type: 'node-test', dir: '.', args },
+  });
+  const result = await runShardTests(cfg, {
+    shard: { index: 1 }, total: 1, runId: 'abcd1234', runDir: root, shardDir: root,
+    files: { 'node-test': files }, env: process.env, values: {}, track: c => c,
+    log: name => path.join(root, name + '.log'),
+  });
+  const verdict = allowedSkips => evaluate({
+    planned: files.map(f => 'node-test|' + f + '|' + f), runId: 'abcd1234',
+    shards: [{ index: 1, ...result }], skips: allowedSkips ? 'file' : 'reason', allowedSkips,
+  });
+  return { verdict, progress: JSON.parse(readFileSync(path.join(root, 'progress.json'))) };
+}
+
+test('mixed nested outcomes preserve case identity, TODO and skip policy (#12)', async t => {
+  const { verdict, progress } = await nodeCases(t, { 'mix.mjs': `
+    import { describe, it } from 'node:test';
+    describe('suite', () => {
+      it('same', () => {});
+      it('same', {skip: 'local only'}, () => {});
+      it.todo('future');
+    });
+    it('ok', () => {});
+  ` });
+  const v = verdict();
+  assert.equal(v.exitCode, 0);
+  assert.equal(v.counts.passed, 2);
+  assert.equal(v.counts.skipped, 1);
+  assert.equal(v.counts.todo, 1);
+  assert.equal(progress.completed, 4);
+  assert.equal(progress.todo, 1);
+  assert.equal(v.skippedTests[0].reason, 'local only');
+  assert.match(v.skippedTests[0].key, /suite › same#2$/);
+  assert.equal(verdict({}).exitCode, 2);
+  assert.equal(verdict({ [v.skippedTests[0].key]: 'approved' }).exitCode, 0);
+  assert.equal(verdict({ 'node-test|mix.mjs|mix.mjs': 'legacy' }).exitCode, 0);
+});
+
+test('zero declarations or matches cannot pass via synthetic file event (#13)', async t => {
+  const flag = process.versions.node.startsWith('22.') ? '--experimental-test-isolation=none' : '--test-isolation=none';
+  for (const args of [[], [flag]]) {
+    const broken = await nodeCases(t, { 'broken.mjs': 'const x = ;' }, args);
+    assert.notEqual(broken.verdict().exitCode, 0);
+    const empty = await nodeCases(t, { 'empty.mjs': '' }, args);
+    assert.equal(empty.verdict().exitCode, 2);
+    const filtered = await nodeCases(t, { 'a.mjs': "import test from 'node:test';test('a',()=>{})" }, [...args, '--test-name-pattern=zzz']);
+    assert.equal(filtered.verdict().exitCode, 2);
+    const mixed = await nodeCases(t, { 'a.mjs': "import test from 'node:test';test('a',()=>{})", 'b.mjs': "import test from 'node:test';test('b',()=>{})" }, [...args, '--test-name-pattern=^a$']);
+    assert.equal(mixed.verdict().counts.passed, 1);
+    assert.equal(mixed.verdict().exitCode, 2);
+  }
+});
+
+test('node failure retains its sibling skip and reported cause (#12)', async t => {
+  const { verdict } = await nodeCases(t, { 'a.mjs': "import test from 'node:test';test('oops',()=>{throw Error('boom')});test('skip',{skip:'known'},()=>{})" });
+  assert.equal(verdict().counts.skipped, 1);
+  assert.equal(verdict().exitCode, 1);
+  assert.match(verdict().failures[0].error, /boom/);
+  const only = await nodeCases(t, { 'a.mjs': "import test from 'node:test';test('skip',{skip:'known'},()=>{})" });
+  assert.equal(only.verdict().exitCode, 0);
+  const approved = await nodeCases(t, { 'a.mjs': "import test from 'node:test';test('skip',{skip:true},()=>{})" });
+  assert.equal(approved.verdict({ 'node-test|a.mjs|case:skip': 'approved' }).exitCode, 0);
+  assert.equal(approved.verdict().exitCode, 2);
+});

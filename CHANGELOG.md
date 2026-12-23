@@ -2,6 +2,18 @@
 
 All notable changes to `shardstack` are documented in this file.
 
+## [0.4.1] - 2026-12-23
+
+### Changed
+- Incomplete provider or sidecar cleanup now returns exit code 2 by default. The CLI, JSON summary and GitHub Action identify affected shards. Set `strictCleanup: false` for warning-only behavior (#18).
+- Supabase cleanup skips resources without a verified local ownership record, including leftovers from older versions (#16).
+
+### Fixed
+- Count individual Node tests, preserve skips and TODOs alongside passing and failing tests, and reject planned files with zero tests (#12, #13).
+- Validate Supabase configuration before provisioning, preserve unrelated values during TOML and JSONC rewrites and reject unsupported TOML syntax without adding dependencies (#14).
+- Validate skip reasons and warn about obsolete entries using the full inventory even on filtered runs (#15).
+- Keep rejected runs out of timing history while retaining valid measurements alongside ordinary test failures (#17).
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

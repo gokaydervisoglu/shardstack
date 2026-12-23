@@ -24,8 +24,10 @@ function report(id, code) {
   const { passed, failed, skipped, flaky, missing } = summary.counts;
   const lines = [
     `### ShardStack · ${id} · exit ${code}`, '',
-    `${passed} passed · ${failed} failed · ${skipped} skipped · ${flaky} flaky · ${missing} missing · ${summary.durationMs} ms`, '',
+    `${passed} passed · ${failed} failed · ${skipped} skipped · ${Number(summary.counts.todo ?? 0)} todo · ${flaky} flaky · ${missing} missing · ${summary.durationMs} ms`, '',
   ];
+  const incomplete = Array.isArray(summary.cleanupFailed) ? summary.cleanupFailed.filter(Number.isSafeInteger) : [];
+  if (incomplete.length) lines.push(`Cleanup incomplete on shards ${incomplete.join(', ')}. Inspect resources and run "npx shardstack clean" before reuse.`, '');
   // status.json is best-effort. Only numeric counters and known states enter the public report.
   try {
     const status = read(path.join(dir, 'status.json'));

@@ -48,3 +48,24 @@ for (const code of [0, 1, 2]) {
     }
   });
 }
+
+test('action reports strict cleanup failure without status telemetry (#18)', t => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'ss-action-clean-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const pkg = path.join(cwd, 'node_modules/shardstack');
+  const dir = path.join(cwd, '.shardstack/runs/abc12345');
+  mkdirSync(pkg, { recursive: true });
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: { shardstack: 'cli.mjs' } }));
+  writeFileSync(path.join(pkg, 'cli.mjs'), "console.log('shardstack run abc12345: 1 files'); process.exitCode = 2;");
+  writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ runId: 'abc12345', exitCode: 2, durationMs: 100,
+    cleanupFailed: [2, 'sensitive'], counts: { passed: 2, failed: 0, skipped: 1, todo: 3, flaky: 0, missing: 0 } }));
+  const report = path.join(cwd, 'report');
+  const result = spawnSync(process.execPath, [action], { cwd, env: { ...process.env,
+    INPUT_OUT_DIR: '.shardstack', GITHUB_OUTPUT: path.join(cwd, 'output'), GITHUB_STEP_SUMMARY: report } });
+  assert.equal(result.status, 2);
+  const body = readFileSync(report, 'utf8');
+  assert.match(body, /Cleanup incomplete on shards 2/);
+  assert.match(body, /3 todo/);
+  assert.doesNotMatch(body, /sensitive/);
+});

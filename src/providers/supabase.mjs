@@ -1,9 +1,11 @@
 // Supabase database provider: wraps the Supabase CLI stack lifecycle behind the unified provider
 // contract while preserving every existing Supabase feature and default.
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import {
   CONFIG_NAMES,
   createWorkdir,
+  shardConfigText,
   findStale,
   removeStack,
   removeStale,
@@ -95,6 +97,10 @@ export const supabaseProvider = {
     const rel = (p) => path.relative(config.root, p) || '.';
     try {
       const file = supabaseConfigFile(config.paths.supabase);
+      if (file) {
+        const shard = { projectId: 'ss_dryrun00_1', ...this.layoutPorts(1, config.ports) };
+        shardConfigText(file, readFileSync(file, 'utf8'), shard, `http://127.0.0.1:${config.ports.app + 1}`);
+      }
       return [file
         ? { name: 'Supabase project', level: 'pass', detail: rel(file) }
         : { name: 'Supabase project', level: 'fail', detail: `no ${CONFIG_NAMES.slice(0, 2).join(' or ')} in ${rel(config.paths.supabase)}`, fix: 'set supabase.dir (or database.dir) in the shardstack config, or run "supabase init"' }];

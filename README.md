@@ -57,7 +57,7 @@ shardstack run 3a2h8cnl: 19 tests in 6 spec files, 3 shards
 3. **Integrity verification:** Confirms every planned test ran once, skips have a reason, no unplanned tests ran, and no source file changed during the run.
 4. **Automatic cleanup:** Removes every database stack/container, Docker network, volume, build folder, and process it started — including after failures or `Ctrl-C`.
 
-**Exit codes:** `0` green, `1` test failures, `2` untrustworthy run (shard failed to start, missing/duplicate tests, unreasoned skip, source modified during run, or aborted).
+**Exit codes:** `0` green, `1` test failures, `2` untrustworthy run (shard failed to start, missing/duplicate tests, unreasoned skip, source modified during run, abort, or incomplete cleanup by default).
 
 ## Database Providers
 
@@ -255,6 +255,18 @@ export default defineConfig({
 | `skips` | `reason` | `reason` (every skip needs a reason) or `file` (`shardstack.skips.json`) |
 | `temperatureGuard.maxC` | `100` | Pause builds if Linux CPU sensor reaches this temperature (`0` disables) |
 | `timeoutMin` | `60` | Total run timeout in minutes |
+| `strictCleanup` | `true` | Incomplete database or service cleanup returns exit code 2. Set to `false` to keep the test exit code and warn instead. |
+
+### Test results and cleanup
+
+- The `node-test` runner plans and times **files**. The verdict and progress count **individual tests**. A planned file with no tests, including one excluded by a name filter, yields `NODE_NO_TESTS` and exit code 2. Authorized skips count as tests. TODOs are reported separately and need no skip approval.
+- With `skips: 'reason'`, supply a reason for each skip, including in files with passing tests. With `skips: 'file'`, map each approved key to a nonblank string in `shardstack.skips.json`. Copy the key from the output, for example `node-test|cart.test.mjs|case:cart › checkout#2` for the second occurrence. The legacy `node-test|cart.test.mjs|cart.test.mjs` approves every skip in that file. Stale entries are checked against the full inventory before file selection. Dynamic Node titles can only be checked for file existence.
+- Exit code 2 leaves timing history unchanged. With ordinary test failures (exit code 1), passed plan entries can still update their timings.
+- For `CLEANUP_INCOMPLETE`, inspect `cleanupFailed` in `summary.json` and run `npx shardstack clean`. Automatic Supabase cleanup needs a private ownership record for the same user, temporary registry and Docker engine, with no live owner. Inspect unverified resources, including leftovers from older releases, manually.
+
+### Supabase configuration
+
+ShardStack validates the rewrite before starting a database and edits only the shard copy. Missing `api` and `db` tables get shard-specific ports. An existing `auth` section gets a `site_url` if missing. TOML supports bare keys, ordinary tables, single-line strings, decimal numbers, booleans and arrays spanning multiple lines. Unsupported syntax such as inline tables or multiline strings stops the run. Use a supported subset or a single `config.jsonc` or `config.json` with a compatible CLI.
 
 ## Environment Variables & Multi-Layer Safety
 

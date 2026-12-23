@@ -18,7 +18,7 @@ function readStatus(entry) {
 function progress(dir, index) {
   const data = readJson(path.join(dir, `shard-${index}`, 'progress.json'), null);
   if (!data || !Number.isInteger(data.completed)) return null;
-  return Object.fromEntries(['total', 'completed', 'passed', 'failed', 'skipped', 'flaky'].map(k => [k, Number.isInteger(data[k]) ? data[k] : null]));
+  return Object.fromEntries(['total', 'completed', 'passed', 'failed', 'skipped', 'flaky', 'todo'].map(k => [k, Number.isInteger(data[k]) ? data[k] : null]));
 }
 
 export function snapshot(entries, { rows, ports, docker, now = Date.now(), root, run }) {

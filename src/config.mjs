@@ -26,6 +26,7 @@ export const DEFAULTS = Object.freeze({
   env: {},
   safety: { allowHosts: ['127.0.0.1', 'localhost', '::1'], passEnv: [], forbidEnv: [] },
   skips: 'reason',
+  strictCleanup: true,
   temperatureGuard: { maxC: 100 },
   timeoutMin: 60,
   outDir: '.shardstack',
@@ -161,6 +162,7 @@ export function validate(c, rawUser = null) {
   int(c.shards?.max, 'shards.max', 1, 32);
 
   if (!isObject(c.env) || Object.values(c.env).some((v) => typeof v !== 'string')) problems.push('env must map variable names to strings');
+  if (typeof c.strictCleanup !== 'boolean') problems.push('strictCleanup must be a boolean');
   if (!['reason', 'file'].includes(c.skips)) problems.push('skips must be "reason" or "file"');
   for (const key of ['allowHosts', 'passEnv', 'forbidEnv']) if (!Array.isArray(c.safety?.[key])) problems.push(`safety.${key} must be an array`);
   if (!Number.isFinite(c.temperatureGuard?.maxC) || (c.temperatureGuard.maxC !== 0 && (c.temperatureGuard.maxC < 60 || c.temperatureGuard.maxC > 110))) {

@@ -117,5 +117,8 @@ export function readSkips(root) {
   if (!existsSync(file)) return {};
   const value = readJson(file, null);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${SKIPS_FILE} must map test keys to reasons`);
+  for (const [key, reason] of Object.entries(value)) {
+    if (typeof reason !== 'string' || !reason.trim()) throw new Error(`${SKIPS_FILE}: ${JSON.stringify(key)} needs a non-empty reason`);
+  }
   return value;
 }

@@ -33,6 +33,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   const pwSearchDirs = [pwDir, appDir, root];
   const env0 = baseEnv(process.env, { root, appDir, passEnv: config.safety.passEnv, extraBinDirs: [pwDir] });
 
+  const allowedSkips = config.skips === 'file' ? readSkips(root) : {};
   // 1. Preconditions.
   const checks = [checkNode(), ...checkFiles(config), checkEnv(config)];
   if (!dryRun) checks.push(await checkDocker(env0), ...(await checkProviderTools(config, env0, root)));
@@ -59,11 +60,14 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   const plan = planShards(tests, timings, count);
   const runId = newRunId();
   const layout = layoutShards(count, runId, config.ports, provider, config.services);
-  say(`${bold('shardstack')} ${dim(`run ${runId}`)}: ${tests.length} tests in ${groups} spec files, ${count} shard${count === 1 ? '' : 's'}` +
+  const unit = config.runner.type === 'node-test' ? 'file' : 'test';
+  const quantity = n => `${n} ${unit}${n === 1 ? '' : 's'}`;
+  const selection = unit === 'file' ? quantity(groups) : `${tests.length} tests in ${groups} spec files`;
+  say(`${bold('shardstack')} ${dim(`run ${runId}`)}: ${selection}, ${count} shard${count === 1 ? '' : 's'}` +
     `${requested ? '' : dim(` (machine allows ${capacity})`)}${plan.untimed ? dim(`, ${plan.untimed} without a recorded time`) : ''}`);
   for (const s of plan.shards) {
     const sh = layout[s.index - 1];
-    say(dim(`  shard ${s.index}: ${s.tests.length} tests, ~${seconds(s.ms)}, ports app ${sh.web} / ${provider.portSummary(sh)}`));
+    say(dim(`  shard ${s.index}: ${quantity(s.tests.length)}, ~${seconds(s.ms)}, ports app ${sh.web} / ${provider.portSummary(sh)}`));
   }
   if (dryRun) return 0;
 
@@ -88,6 +92,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   let timeout = null;
 
   const results = [];
+  let cleanupFailed = [];
   try {
     mkdirSync(runDir, { recursive: true, mode: 0o700 });
     writeJson(path.join(runDir, 'plan.json'), { runId, provider: provider.name, count, shards: plan.shards.map((s) => ({ index: s.index, ms: s.ms, groups: s.groups })) });
@@ -100,8 +105,10 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
 
     // Stacks left by runs that died without cleaning up hold ports and memory.
     const stale = findAllStale(liveRunIds());
+    for (const error of stale.errors) say(yellow(redactSecrets(error)));
     if (stale.containers.length || stale.volumes.length || stale.networks.length) {
       const removed = removeAllStale(stale);
+      for (const error of removed.errors.slice(stale.errors.length)) say(yellow(redactSecrets(error)));
       say(dim(`Removed leftovers of earlier runs: ${removed.containers} containers, ${removed.volumes} volumes, ${removed.networks} networks.`));
     }
 
@@ -115,17 +122,11 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     status.phase('cleaning');
     say(dim('Cleaning up…'));
     await Promise.all([...children].map((c) => stopTree(c, { graceMs: 5000 })));
-    await Promise.all([...stacks].map(async ({ shard, workdir }) => {
-      try {
-        const svcErrors = stopShardServices(shard);
-        await provider.remove(shard, { workdir, env: env0 });
-        if (svcErrors.length) throw new Error(svcErrors.join('; '));
-        status.update(shard.index, { cleanup: 'done' });
-      } catch (error) {
-        status.update(shard.index, { cleanup: 'incomplete' });
-        say(yellow(`  shard ${shard.index}: cleanup incomplete (${redactSecrets(error.message)}); "npx shardstack clean" removes the rest`));
-      }
-    }));
+    cleanupFailed = await cleanupStacks([...stacks], {
+      stopServices: stopShardServices,
+      remove: (shard, workdir) => provider.remove(shard, { workdir, env: env0 }),
+      update: status.update,
+    });
     if (config.app.build !== null) removeBuilds(appDir, runId);
     if (nextEnv) restoreNextEnv(nextEnv);
     process.off('SIGINT', onSignal);
@@ -137,20 +138,40 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
 
   // 4. Verdict.
   const sourceEnd = sourceFingerprint(root);
-  const verdict = evaluate({
+  const evaluation = {
+    cleanupFailed, strictCleanup: config.strictCleanup,
+    inventory: listing.tests.map(t => t.key), aborted,
     planned: tests.map((t) => t.key), support: [...support], runId, shards: results,
-    skips: config.skips, allowedSkips: config.skips === 'file' ? readSkips(root) : {}, sourceStart, sourceEnd,
-  });
-  if (aborted) verdict.problems.unshift({ code: 'RUN_ABORTED', detail: aborted });
-  if (aborted) { verdict.exitCode = 2; verdict.ok = false; }
-  if (results.every((r) => r.report) && !aborted) saveTimings(config.paths.out, timingsFrom(results), all.map((t) => t.key));
+    skips: config.skips, allowedSkips, sourceStart, sourceEnd,
+  };
+  const verdict = evaluateAndSaveTimings(evaluation, config.paths.out, all.map(t => t.key));
   const htmlReport = await mergeRunnerReports(config, { appDir, pwSearchDirs, runDir, env: env0 });
-  const summary = { runId, provider: provider.name, startedAt: new Date(started).toISOString(), durationMs: Date.now() - started, shards: count, ...verdict, htmlReport };
+  const summary = { runId, cleanupFailed, provider: provider.name, startedAt: new Date(started).toISOString(), durationMs: Date.now() - started, shards: count, ...verdict, htmlReport };
   writeJson(path.join(runDir, 'summary.json'), summary);
   writeJson(path.join(config.paths.out, 'last-run.json'), summary);
   pruneRuns(path.join(config.paths.out, 'runs'));
   printVerdict(summary, runDir, root);
   return verdict.exitCode;
+}
+
+export function evaluateAndSaveTimings(evaluation, outDir, existingKeys) {
+  const verdict = evaluate(evaluation);
+  const measured = timingsFrom(evaluation, verdict);
+  if (measured) saveTimings(outDir, measured, existingKeys);
+  return verdict;
+}
+
+// Both cleanup steps must run even when one throws. Never copy provider output
+// into the verdict, which may be consumed by CI without optional status.json.
+export async function cleanupStacks(stacks, { stopServices, remove, update }) {
+  const results = await Promise.all(stacks.map(async ({ shard, workdir }) => {
+    let failed = false;
+    try { failed = stopServices(shard).length > 0; } catch { failed = true; }
+    try { await remove(shard, workdir); } catch { failed = true; }
+    update(shard.index, { cleanup: failed ? 'incomplete' : 'done' });
+    return failed ? shard.index : null;
+  }));
+  return results.filter(index => index !== null);
 }
 
 /** Waits while the CPU is at or above the configured limit (at most ten minutes). */
@@ -312,6 +333,7 @@ function pruneRuns(runsDir) {
   let names = [];
   try { names = readdirSync(runsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return; }
   const live = liveRunIds();
+  if (!live) return;
   const byAge = names.map((name) => ({ name, at: safeMtime(path.join(runsDir, name)) })).sort((a, b) => b.at - a.at);
   for (const { name } of byAge.slice(KEEP_RUNS)) if (!live.has(name)) rmSync(path.join(runsDir, name), { recursive: true, force: true });
 }
@@ -337,9 +359,12 @@ function printVerdict(summary, runDir, root) {
   };
   say('');
   list(failures, (f) => say(`${MARK.fail} ${f.key} ${dim(`(shard ${f.shard})`)}${f.error ? `\n    ${plain(f.error).split('\n')[0]}` : ''}`));
-  list(problems, (p) => say(`${MARK.fail} ${bold(p.code)}${p.key ? ` ${p.key}` : ''}${p.shard ? dim(` (shard ${p.shard})`) : ''}${p.detail ? `: ${plain(p.detail)}` : ''}`));
-  list(warnings, (w) => say(`${MARK.warn} ${w.code} ${w.key ?? ''}${w.detail ? dim(`: ${w.detail}`) : ''}`));
-  const line = `${counts.passed} passed, ${counts.failed} failed, ${counts.flaky} flaky, ${counts.skipped} skipped` +
+  // Cleanup guidance must stay visible even when the issue list is truncated.
+  if (summary.cleanupFailed.length) say(yellow(`CLEANUP_INCOMPLETE on shards ${summary.cleanupFailed.join(', ')}. Inspect resources and run "npx shardstack clean" before reuse.`));
+  list(problems.filter(p => p.code !== 'CLEANUP_INCOMPLETE'), (p) => say(`${MARK.fail} ${bold(p.code)}${p.key ? ` ${p.key}` : ''}${p.shard ? dim(` (shard ${p.shard})`) : ''}${p.detail ? `: ${plain(p.detail)}` : ''}`));
+  list(warnings.filter(w => w.code !== 'CLEANUP_INCOMPLETE'), (w) => say(`${MARK.warn} ${w.code} ${w.key ?? ''}${w.detail ? dim(`: ${w.detail}`) : ''}`));
+  list(summary.skippedTests, t => say(dim(`  ${t.status}: ${t.key}${t.reason ? ': ' + t.reason : ''}`)));
+  const line = `${counts.passed} passed, ${counts.failed} failed, ${counts.flaky} flaky, ${counts.skipped} skipped` + (counts.todo ? `, ${counts.todo} todo` : '') +
     `${counts.missing ? `, ${counts.missing} not run` : ''}${counts.unplanned ? `, ${counts.unplanned} unplanned` : ''} in ${seconds(summary.durationMs)}`;
   say('');
   if (summary.exitCode === 0) say(green(`✓ Green: ${line}`));
