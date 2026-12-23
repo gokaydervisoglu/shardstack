@@ -166,6 +166,7 @@ export function screen(frame, { width = 80, height = 24, selected = 0, cursor, o
       const notes = Object.entries(s.pids).map(([role, pid]) => muted(safe(role) + ' ' + safe(pid)));
       if (p?.failed) notes.push(red(p.failed + ' failed'));
       if (p?.skipped) notes.push(amber(p.skipped + ' skipped'));
+      if (p?.todo) notes.push(amber(p.todo + ' todo'));
       if (p?.flaky) notes.push(amber(p.flaky + ' flaky'));
       if (c.state !== 'idle') notes.push('cleanup ' + state(c.state));
       if (Object.keys(s.pids).length) notes[0] = muted('PID ') + notes[0];

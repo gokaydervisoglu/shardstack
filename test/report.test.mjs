@@ -57,5 +57,59 @@ test('duplicates, foreign reports, unplanned tests and source changes are proble
 
 test('timings come from passed tests only', () => {
   const r = report('r', 1, [spec('one', 'chromium', 'expected'), spec('two', 'chromium', 'unexpected')]);
-  assert.deepEqual(timingsFrom([{ report: r }, { report: null }]), { 'chromium|a.spec.ts|group › one': 1000 });
+  assert.deepEqual(timingsFrom({ runId: 'r', planned: testsOf(r).map(t => t.key), shards: [{ index: 1, report: r }] }), { 'chromium|a.spec.ts|group › one': 1000 });
+});
+
+test('reject malformed Node cases instead of counting them as successful (#12, #17)', () => {
+  const s = spec('one', 'node-test', 'expected');
+  const r = report('r', 1, [s]);
+  const key = 'node-test|a.spec.ts|case:example';
+  const entry = { key, status: 'passed' };
+  for (const cases of [[{ key, status: 'unknown' }], [entry, entry], [null], {}]) {
+    s.tests[0].nodeCases = cases;
+    const run = { planned: [testsOf(r)[0].key], runId: 'r', shards: [{ index: 1, report: r }] };
+    assert.equal(evaluate(run).exitCode, 2);
+    assert.equal(timingsFrom(run), null);
+  }
+});
+
+test('only warn of stale skips against complete inventory (#15)', () => {
+  const key = 'p|a.spec.ts|group › one';
+  const input = { planned: [key], shards: [{ index: 1, report: report('r', 1, [spec('one', 'p', 'expected')]) }],
+    skips: 'file', allowedSkips: { [key]: 'ran', old: 'gone', filtered: 'exists', setup: 'support' } };
+  assert.deepEqual(evaluate(input).warnings.map(w => w.code), ['ALLOWED_SKIP_RAN']);
+  const verdict = evaluate({ ...input, inventory: [key, 'filtered', 'setup'] });
+  assert.deepEqual(verdict.warnings.map(w => w.key), [key, 'old']);
+});
+
+test('reject timing history on invalid verdicts and abort, keep ordinary passed siblings (#17)', () => {
+  const key = 'p|a.spec.ts|group › one';
+  const shard = { index: 1, report: report('r', 1, [spec('one', 'p', 'expected'), spec('two', 'p', 'unexpected')]) };
+  const run = { planned: [key, key.replace('one','two')], runId: 'r', shards: [shard] };
+  assert.deepEqual(timingsFrom(run), { [key]: 1000 });
+  for (const patch of [{ runId: 'foreign' }, { aborted: true }, { planned: [] },
+    { shards: [{...shard, index: 2}] }, { shards: [shard, shard] },
+    { sourceStart: { hash: 'a' }, sourceEnd: {hash:'b'} }]) {
+    assert.equal(timingsFrom({ ...run, ...patch }), null);
+  }
+});
+
+test('timing persistence leaves trusted values intact on rejection (#17)', async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { readTimings, saveTimings } = await import('../src/state.mjs');
+  const { evaluateAndSaveTimings } = await import('../src/commands/run.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'ss-timing-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const key = 'p|a.spec.ts|group › one';
+  const input = { runId: 'r', planned: [key], shards: [{ index: 1, report: report('r', 1, [spec('one', 'p', 'expected')]) }] };
+  saveTimings(dir, { [key]: 42, previous: 33 }, [key, 'previous']);
+  for (const patch of [{ runId: 'foreign' }, { aborted: 'interrupted' }, { sourceStart: { hash: 'a' }, sourceEnd: null },
+    { shards: [{ index: 1, report: report('r', 1, [spec('one', 'p', 'expected', { resultStatus: 'interrupted' })]) }] }]) {
+    assert.equal(evaluateAndSaveTimings({ ...input, ...patch }, dir, [key]).exitCode, 2);
+    assert.deepEqual(readTimings(dir), { [key]: 42, previous: 33 });
+  }
+  assert.equal(evaluateAndSaveTimings(input, dir, [key]).exitCode, 0);
+  assert.deepEqual(readTimings(dir), { [key]: 1000 });
 });

@@ -31,103 +31,65 @@ export default async function* shardstackNodeTestReporter(source) {
   const files = new Map();
   const progress = progressWriter();
 
-  const ensure = (rel) => {
-    if (!files.has(rel)) {
-      files.set(rel, {
-        file: rel,
-        passed: 0,
-        failed: 0,
-        skipped: 0,
-        unreasonedSkips: 0,
-        durationMs: 0,
-        skipReason: null,
-        error: null,
-        sawEvent: false,
-      });
-    }
-    return files.get(rel);
-  };
-
-  for (const rel of expectedFiles) ensure(rel);
-
-  for await (const event of source) {
-    if (event.type !== 'test:pass' && event.type !== 'test:fail') continue;
-    const data = event.data ?? {};
-    const rel = relPosix(testDir, data.file);
-    if (!rel) continue;
-    const entry = ensure(rel);
-    const nesting = data.nesting ?? 0;
-
-    // Track unreasoned skips at ANY nesting depth so a passing sibling or subtest never hides one.
-    const isSkip = data.skip !== undefined && data.skip !== false;
-    const isTodo = data.todo !== undefined && data.todo !== false;
-    if (isSkip) {
-      const reason = typeof data.skip === 'string' ? data.skip.trim() : '';
-      if (!reason) entry.unreasonedSkips++;
-      else if (!entry.skipReason) entry.skipReason = reason;
-    }
-
-    if (nesting !== 0) continue;
-    progress.record(isTodo || isSkip ? 'skipped' : event.type === 'test:fail' ? 'failed' : 'passed');
-    entry.sawEvent = true;
-    const ms = Number(data.details?.duration_ms ?? 0);
-    if (Number.isFinite(ms) && ms > 0) entry.durationMs += ms;
-
-    if (isTodo) {
-      entry.skipped++;
-      const reason = typeof data.todo === 'string' ? data.todo.trim() : 'todo';
-      if (reason && !entry.skipReason) entry.skipReason = reason;
-    } else if (event.type === 'test:fail') {
-      entry.failed++;
-      if (!entry.error) entry.error = `${data.name}: ${errorMessage(data.details?.error)}`;
-    } else if (isSkip) {
-      entry.skipped++;
-    } else {
-      entry.passed++;
-    }
+  function entry(file) {
+    if (!files.has(file)) files.set(file, { file, cases: [], path: [], keys: new Map(), used: new Set(), duration: 0 });
+    return files.get(file);
   }
+  for (const file of expectedFiles) entry(file);
 
-  progress.flush();
-  const suites = [...files.values()].map((entry) => {
-    let status = 'expected';
-    const annotations = [];
-    const result = { duration: Math.round(entry.durationMs), status: 'passed', annotations: [] };
-
-    if (entry.failed > 0) {
-      status = 'unexpected';
-      result.status = 'failed';
-      result.error = { message: entry.error ?? 'test failed' };
-    } else if (!entry.sawEvent) {
-      status = 'listed';
-    } else if (entry.unreasonedSkips > 0) {
-      // Any unreasoned skip anywhere in the file surfaces as skipped-without-reason to evaluate().
-      status = 'skipped';
-      result.status = 'skipped';
-      annotations.push({ type: 'skip', description: '' });
-    } else if (entry.passed === 0 && entry.skipped > 0) {
-      status = 'skipped';
-      result.status = 'skipped';
-      annotations.push({ type: 'skip', description: entry.skipReason ?? '' });
+  for await (const { type, data } of source) {
+    if (!['test:start', 'test:summary', 'test:pass', 'test:fail'].includes(type)) continue;
+    const file = relPosix(testDir, data.file);
+    if (!file) continue; // Includes the cumulative summary.
+    const row = entry(file);
+    if (type === 'test:summary') {
+      row.total = data.counts.tests;
+      continue;
     }
-
-    return {
-      title: entry.file,
-      file: entry.file,
-      specs: [{
-        title: entry.file,
-        file: entry.file,
-        tests: [{
-          projectName: 'node-test',
-          status,
-          annotations,
-          results: status === 'listed' ? [] : [result],
-        }],
-      }],
-    };
+    const level = data.nesting ?? 0;
+    if (type === 'test:start') {
+      row.path[level] = data.name;
+      continue;
+    }
+    // Node emits a successful file wrapper for empty modules and unmatched filters.
+    if (type === 'test:pass' && !level && data.line === 1 && data.column === 1 &&
+        canonical(data.name) === canonical(data.file)) continue;
+    if (!level) row.duration += Number(data.details?.duration_ms) || 0;
+    if (data.details?.type === 'suite') {
+      if (type === 'test:fail' && !row.cases.some(c => c.status === 'failed')) {
+        row.suiteError = errorMessage(data.details?.error);
+      }
+      continue;
+    }
+    const title = [...row.path.slice(0, level), data.name].join(' › ');
+    let n = row.keys.get(title) ?? 0;
+    let key;
+    do {
+      n++;
+      key = `node-test|${file}|case:${title}${n > 1 ? '#' + n : ''}`;
+    } while (row.used.has(key));
+    row.keys.set(title, n);
+    row.used.add(key);
+    const todo = data.todo !== undefined && data.todo !== false;
+    const skip = data.skip !== undefined && data.skip !== false;
+    const status = todo ? 'todo' : skip ? 'skipped' : type === 'test:fail' ? 'failed' : 'passed';
+    const reason = todo ? data.todo : data.skip;
+    row.cases.push({
+      key, status,
+      reason: typeof reason === 'string' ? redactSecrets(reason.trim()) : '',
+      error: status === 'failed' ? errorMessage(data.details?.error) : null,
+    });
+    progress.record(status);
+  }
+  progress.flush();
+  // One plan key per file, individual cases for the verdict and skip policy.
+  const suites = [...files.values()].map(({ file, cases, total, duration, suiteError }) => {
+    const failed = suiteError || cases.some(c => c.status === 'failed');
+    const result = { duration: Math.round(duration), status: failed ? 'failed' : 'passed' };
+    return { file, title: file, specs: [{ file, title: file, tests: [{
+      projectName: 'node-test', status: failed ? 'unexpected' : 'expected',
+      nodeCases: cases, nodeTotal: total, suiteError, results: [result],
+    }] }] };
   });
-
-  yield `${JSON.stringify({
-    config: { metadata: { shardstack: { mode: 'run', runId, shard } } },
-    suites,
-  }, null, 2)}\n`;
+  yield JSON.stringify({ config: { metadata: { shardstack: { mode: 'run', runId, shard } } }, suites }, null, 2) + '\n';
 }

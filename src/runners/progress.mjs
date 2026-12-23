@@ -13,7 +13,7 @@ export function progressWriter(total = null) {
     record(outcome, previous) {
       if (previous) counts[previous]--;
       else counts.completed++;
-      counts[outcome]++;
+      counts[outcome] = (counts[outcome] ?? 0) + 1;
       if (Date.now() >= next) flush();
     },
     flush,

@@ -28,6 +28,7 @@ export function testsOf(report) {
         const skip = annotations.find((a) => a.type === 'skip' || a.type === 'fixme');
         out.push({
           key, project, file, title,
+          ...(project === 'node-test' && Object.hasOwn(test, 'nodeCases') ? { cases: test.nodeCases, total: test.nodeTotal, suiteError: test.suiteError } : {}),
           status: results.length ? test.status ?? 'unknown' : 'listed',
           durationMs: results.reduce((ms, r) => ms + (r.duration ?? 0), 0),
           lastStatus: last?.status ?? null,
@@ -45,15 +46,18 @@ export function testsOf(report) {
 /**
  * Judges a finished run.
  * @param {{ planned: string[], support?: string[], runId?: string, shards: Array<{ index: number, report: any | null, exitCode?: number | null, setupError?: string | null }>,
+ *   inventory?: string[], aborted?: string | null, cleanupFailed?: number[], strictCleanup?: boolean,
  *   skips: 'reason' | 'file', allowedSkips?: Record<string, string>, sourceStart: { hash: string } | null, sourceEnd: { hash: string } | null }} run
  * `support` are the projects (setup, teardown) that run in every shard; their tests are checked per
  * shard instead of against the plan.
  */
-export function evaluate({ planned, support = [], runId, shards, skips, allowedSkips = {}, sourceStart, sourceEnd }) {
+export function evaluate({ planned, inventory, aborted, cleanupFailed = [], strictCleanup = true, support = [], runId, shards, skips, allowedSkips = {}, sourceStart, sourceEnd }) {
   const problems = [];
   const failures = [];
   const warnings = [];
   const counts = { passed: 0, failed: 0, flaky: 0, skipped: 0, missing: 0, unplanned: 0 };
+  const skippedTests = [];
+  const caseStatuses = new Map();
   const seen = new Map();
   const supportSet = new Set(support);
   for (const shard of shards) {
@@ -80,6 +84,35 @@ export function evaluate({ planned, support = [], runId, shards, skips, allowedS
     if (runs.length > 1) problems.push({ code: 'TEST_RAN_TWICE', key, detail: `shards ${runs.map((r) => r.shard).join(', ')}` });
     const { shard, test } = runs[0];
     if (test.lastStatus === 'interrupted') { problems.push({ code: 'TEST_INTERRUPTED', key, shard }); continue; }
+    if ('cases' in test) {
+      if (!Array.isArray(test.cases)) {
+        problems.push({ code: 'NODE_INVALID_REPORT', key, shard });
+        continue;
+      }
+      if (test.suiteError) failures.push({ key, shard, error: test.suiteError });
+      if (!test.cases.length || (test.total !== undefined && test.total !== test.cases.length)) {
+        problems.push({ code: test.cases.length ? 'NODE_COUNT_MISMATCH' : 'NODE_NO_TESTS', key, shard,
+          detail: 'check node:test declarations, filters and file attribution' });
+      }
+      for (const c of test.cases) {
+        if (typeof c?.key !== 'string' || !c.key.startsWith(`node-test|${test.file}|case:`) ||
+            caseStatuses.has(c.key) || !['passed', 'skipped', 'failed', 'todo'].includes(c.status)) {
+          problems.push({ code: 'NODE_INVALID_REPORT', key, shard });
+          continue;
+        }
+        caseStatuses.set(c.key, c.status);
+        counts[c.status] = (counts[c.status] ?? 0) + 1;
+        if (c.status === 'failed') failures.push({ key: c.key, shard, error: c.error });
+        if (c.status !== 'skipped' && c.status !== 'todo') continue;
+        const reason = allowedSkips[c.key] || allowedSkips[key] || c.reason;
+        skippedTests.push({ key: c.key, status: c.status, shard, reason });
+        if (c.status === 'todo') continue;
+        const allowed = skips === 'file' ? Object.hasOwn(allowedSkips, c.key) || Object.hasOwn(allowedSkips, key) : Boolean(c.reason);
+        if (!allowed) problems.push({ code: 'TEST_SKIPPED_WITHOUT_REASON', key: c.key, shard,
+          detail: skips === 'file' ? 'not in shardstack.skips.json' : 'test.skip() has no reason' });
+      }
+      continue;
+    }
     if (test.status === 'expected') counts.passed++;
     else if (test.status === 'flaky') { counts.flaky++; warnings.push({ code: 'TEST_FLAKY', key, shard }); }
     else if (test.status === 'skipped') {
@@ -90,9 +123,15 @@ export function evaluate({ planned, support = [], runId, shards, skips, allowedS
     else { counts.failed++; failures.push({ key, shard, error: test.error }); }
   }
   if (skips === 'file') {
+    const available = inventory && new Set(inventory);
     for (const key of Object.keys(allowedSkips)) {
       const t = seen.get(key)?.[0]?.test;
-      if (t && t.status !== 'skipped') warnings.push({ code: 'ALLOWED_SKIP_RAN', key, detail: 'listed in shardstack.skips.json but ran; remove it from the list' });
+      // Node titles are dynamic. Only the file inventory is known before execution.
+      const file = key.match(/^node-test\|([^|]+)\|case:/)?.[1];
+      const known = file ? `node-test|${file}|${file}` : key;
+      if (available && !available.has(known)) warnings.push({ code: 'STALE_SKIP_ENTRY', key, detail: 'not found in full test inventory' });
+      const ran = Array.isArray(t?.cases) ? t.cases.length && !t.cases.some(c => c?.status === 'skipped') : t && t.status !== 'skipped';
+      if (ran || (caseStatuses.has(key) && caseStatuses.get(key) !== 'skipped')) warnings.push({ code: 'ALLOWED_SKIP_RAN', key, detail: 'listed in shardstack.skips.json but ran; remove it from the list' });
     }
   }
   for (const key of seen.keys()) if (!plannedSet.has(key)) { counts.unplanned++; problems.push({ code: 'TEST_NOT_PLANNED', key }); }
@@ -106,17 +145,27 @@ export function evaluate({ planned, support = [], runId, shards, skips, allowedS
       }
     }
   }
-  if (sourceStart && sourceEnd && sourceStart.hash !== sourceEnd.hash) problems.push({ code: 'SOURCE_CHANGED', detail: 'files changed while the run was going; the result does not describe one version of the code' });
+  if (sourceStart?.hash !== sourceEnd?.hash) problems.push({ code: 'SOURCE_CHANGED', detail: 'files changed while the run was going; the result does not describe one version of the code' });
+  for (const shard of cleanupFailed) {
+    (strictCleanup ? problems : warnings).push({ code: 'CLEANUP_INCOMPLETE', shard,
+      detail: `shard ${shard}: inspect remaining resources and run "npx shardstack clean" before reuse` });
+  }
+  if (aborted) problems.unshift({ code: 'RUN_ABORTED', detail: aborted });
   const exitCode = problems.length ? 2 : failures.length ? 1 : 0;
-  return { ok: exitCode === 0, exitCode, counts, failures, problems, warnings };
+  return { ok: exitCode === 0, exitCode, counts, failures, problems, warnings, skippedTests };
 }
 
-/** Recorded durations of the passed tests of a run, by test key. */
-export function timingsFrom(shards) {
+// Never prune on a rejected run. Ordinary failed tests do not invalidate passed siblings.
+export function timingsFrom(run, verdict = evaluate(run)) {
+  if (!run.runId || verdict.exitCode === 2) return null;
+  const planned = new Set(run.planned);
   const out = {};
-  for (const shard of shards) {
-    if (!shard.report) continue;
-    for (const t of testsOf(shard.report)) if (t.status === 'expected' && t.durationMs > 0) out[t.key] = Math.round(t.durationMs);
+  for (const shard of run.shards) {
+    for (const t of testsOf(shard.report)) {
+      if (planned.has(t.key) && t.status === 'expected' && t.lastStatus === 'passed' &&
+          (!t.cases || t.cases.some(c => c.status === 'passed')) &&
+          Number.isFinite(t.durationMs) && t.durationMs > 0) out[t.key] = Math.round(t.durationMs);
+    }
   }
   return out;
 }

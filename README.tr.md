@@ -57,7 +57,7 @@ shardstack run 3a2h8cnl: 19 tests in 6 spec files, 3 shards
 3. **Bütünlük doğrulaması:** Planlanan her testin tam bir kez koştuğunu, `test.skip()` çağrılarının gerekçeli olduğunu, plansız test koşmadığını ve koşu sırasında kaynak dosyaların değişmediğini kontrol eder.
 4. **Otomatik temizlik:** Başlatılan tüm veritabanı stack/konteynerlerini, Docker ağlarını, volume'larını, build klasörlerini ve süreçleri — hata veya `Ctrl-C` durumunda bile — temizler.
 
-**Çıkış kodları:** `0` yeşil, `1` test hatası, `2` koşu güvenilir değil (shard ayağa kalkmadı, eksik/çift test, gerekçesiz skip, koşu sırasında kaynak değişimi veya kesinti).
+**Çıkış kodları:** `0` yeşil, `1` test hatası, `2` koşu güvenilir değil (shard ayağa kalkmadı, eksik/çift test, gerekçesiz skip, koşu sırasında kaynak değişimi, kesinti veya varsayılan ayarda eksik temizlik).
 
 ## Veritabanı Sağlayıcıları
 
@@ -255,6 +255,18 @@ export default defineConfig({
 | `skips` | `reason` | `reason` (gerekçeli skip) veya `file` (`shardstack.skips.json`) |
 | `temperatureGuard.maxC` | `100` | Linux CPU sıcaklığı bu eşiğe ulaşırsa build bekletilir (`0` kapatır) |
 | `timeoutMin` | `60` | Toplam koşu zaman aşımı (dakika) |
+| `strictCleanup` | `true` | Veritabanı veya servis temizliği eksik kalırsa çıkış kodu 2 olur. `false` seçilirse uyarı verilir ve testlerin çıkış kodu korunur. |
+
+### Test sonuçları ve temizlik
+
+- `node-test` çalıştırıcısı planı ve süreleri **dosya** bazında tutar. İlerleme ve sonuçlar **tek tek testleri** sayar. Ad filtresi nedeniyle bile olsa planlanan bir dosyada hiç test bulunmazsa `NODE_NO_TESTS` ve çıkış kodu 2 döner. İzinli atlamalar test sayılır. TODO kayıtları ayrı gösterilir ve atlama izni gerektirmez.
+- `skips: 'reason'` kullanırken aynı dosyada geçen testler olsa bile her atlama için gerekçe belirtin. `skips: 'file'` kullanırken `shardstack.skips.json` içinde her izinli anahtara boş olmayan bir metin yazın. Anahtarı çıktıdan kopyalayın. Örneğin `node-test|cart.test.mjs|case:cart › checkout#2` aynı adlı ikinci testi belirtir. Eski `node-test|cart.test.mjs|cart.test.mjs` anahtarı dosyadaki tüm atlamalara izin verir. Geçersiz kalan kayıtlar dosya filtresinden önceki tam listeye göre belirlenir. Dinamik Node test adlarında yalnızca dosyanın varlığı denetlenebilir.
+- Çıkış kodu 2 olduğunda süre geçmişi korunur. Normal test hatalarında (çıkış kodu 1) geçen plan öğelerinin süreleri güncellenebilir.
+- `CLEANUP_INCOMPLETE` durumunda `summary.json` içindeki `cleanupFailed` listesini inceleyin ve `npx shardstack clean` çalıştırın. Otomatik Supabase temizliği için aynı kullanıcıya, geçici kayıt dizinine ve Docker motoruna ait özel sahiplik kaydı gerekir. Sahip süreç hâlâ çalışıyorsa kaynaklar korunur. Eski sürümlerden kalanlar dahil sahipliği doğrulanamayan kaynakları elle inceleyin.
+
+### Supabase yapılandırması
+
+ShardStack dönüşümü veritabanını başlatmadan önce doğrular ve yalnızca shard kopyasını değiştirir. Eksik `api` ve `db` tabloları shard portlarıyla oluşturulur. `auth` bölümü varsa eksik `site_url` eklenir. TOML için tırnaksız anahtarlar, standart tablolar, tek satırlı metinler, ondalık sayılar, mantıksal değerler ve birden fazla satıra yayılan diziler desteklenir. Satır içi tablolar veya çok satırlı metinler gibi desteklenmeyen yapılar koşuyu durdurur. Desteklenen biçimi veya uyumlu bir CLI ile tek bir `config.jsonc` ya da `config.json` kullanın.
 
 ## Environment Değişkenleri ve Çok Katmanlı Güvenlik
 

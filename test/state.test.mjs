@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireLock, LockedError, newRunId, readTimings, saveTimings } from '../src/state.mjs';
@@ -47,4 +47,14 @@ test('temperature reads the hottest CPU sensor', () => {
     temps.forEach((t, i) => writeFileSync(path.join(root, zone, `temp${i + 1}_input`), String(t)));
   }
   assert.equal(cpuTemperatureC(root), 61);
+});
+
+test('skip reasons must be non-empty strings (#15)', async t => {
+  const { readSkips } = await import('../src/state.mjs');
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'ss-skips-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const reason of ['', '  ', false, null, 123]) {
+    writeFileSync(path.join(dir, 'shardstack.skips.json'), JSON.stringify({ badKey: reason }));
+    assert.throws(() => readSkips(dir), /badKey/);
+  }
 });

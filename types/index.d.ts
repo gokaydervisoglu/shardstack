@@ -185,6 +185,8 @@ export interface ShardstackConfig {
     /** Variables that must not be set in a shard. */
     forbidEnv?: string[];
   };
+  /** Incomplete teardown invalidates the run by default. */
+  strictCleanup?: boolean;
   /** "reason": a skip needs a reason in test.skip(); "file": allowed skips are listed in shardstack.skips.json. */
   skips?: 'reason' | 'file';
   /** Wait before building while the CPU is at or above maxC °C (0 turns it off). Linux only. */
@@ -233,6 +235,6 @@ export interface MonitorShard {
     conflict: string | null;
   }>;
   resources: Record<'hostCpuPct' | 'hostRamMiB' | 'dockerCpuPct' | 'dockerRamMiB' | 'totalCpuPct' | 'totalRamMiB', number | null>;
-  progress: { total: number | null; completed: number; passed: number; failed: number; skipped: number; flaky: number } | null;
+  progress: { total: number | null; completed: number; passed: number; failed: number; skipped: number; todo?: number | null; flaky: number } | null;
   cleanup: { state: string; remainingProcesses: number; containers: number | null; networks: number | null; volumes: number | null };
 }

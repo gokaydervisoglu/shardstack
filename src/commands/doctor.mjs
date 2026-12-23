@@ -5,7 +5,7 @@ import { loadConfig } from '../config.mjs';
 import { baseEnv, dryPlaceholders, fillEnv, hardcodedAddresses } from '../env.mjs';
 import { findAllStale, getProvider } from '../providers/index.mjs';
 import { listSuite } from '../runners/index.mjs';
-import { liveRunIds } from '../state.mjs';
+import { liveRunIds, readSkips } from '../state.mjs';
 import { MARK, bold, dim, green, red, say } from '../ui.mjs';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -15,6 +15,7 @@ export async function doctorCommand({ root }) {
   let config;
   try {
     config = await loadConfig(root);
+    if (config.skips === 'file') readSkips(root);
     checks.push({ name: 'Config', level: 'pass', detail: `${path.relative(root, config.file)} (${config.database.provider}, ${config.runner.type})` });
   } catch (error) {
     checks.push({ name: 'Config', level: 'fail', detail: error.message });
@@ -52,7 +53,7 @@ async function suiteChecks(config, provider, env) {
     }
     const defaultDir = config.paths.runnerDir ?? pwDir;
     const where = new Map(tests.map((t) => [t.file, path.join(testDirs[t.project] ?? defaultDir, t.file)]));
-    const out = [{ name: 'Suite', level: 'pass', detail: `${tests.length} tests in ${files.length} files${support.length ? `, support projects: ${support.join(', ')}` : ''}` }];
+    const out = [{ name: 'Suite', level: 'pass', detail: config.runner.type === 'node-test' ? `${files.length} files` : `${tests.length} tests in ${files.length} files${support.length ? `, support projects: ${support.join(', ')}` : ''}` }];
     const sources = {};
     for (const file of files) {
       try { sources[file] = readFileSync(where.get(file), 'utf8'); } catch { /* unreadable: skip */ }

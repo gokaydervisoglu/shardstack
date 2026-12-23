@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseStatusEnv, redirectUrls, shardConfigJson, shardConfigToml, stripJsonComments } from '../src/supabase.mjs';
+import { shardConfigText, parseStatusEnv, redirectUrls, shardConfigJson, shardConfigToml, stripJsonComments } from '../src/supabase.mjs';
 import { layoutShards } from '../src/plan.mjs';
 
 const TOML = `project_id = "myapp"
@@ -49,6 +49,20 @@ test('a missing project_id is added', () => {
   assert.match(shardConfigToml('[api]\nport = 1\n', shard, 'http://127.0.0.1:3101'), /^project_id = "ss_abcd1234_1"/);
 });
 
+test('full Supabase rewrite never falls back to default API or DB ports (#14)', () => {
+  const [shard] = layoutShards(1, 'abcd1234', { app: 3100, supabase: 24000, step: 10 });
+  const app = 'http://127.0.0.1:3101';
+  const toml = shardConfigText('config.toml', '[auth]\nadditional_redirect_urls = ["http://localhost:3000/*#tab"]', shard, app);
+  assert.ok(toml.includes(app + '/*#tab'));
+  assert.match(toml, /\[api\]\nport = 24011/);
+  assert.match(toml, /\[db\]\nport = 24012\nshadow_port = 24013/);
+  const json = JSON.parse(shardConfigText('config.jsonc', '{}', shard, app));
+  assert.equal(json.api.port, 24011);
+  assert.equal(json.db.port, 24012);
+  assert.equal(json.db.shadow_port, 24013);
+  assert.throws(() => shardConfigText('config.toml', 'api = 42', shard, app));
+});
+
 test('redirect URLs keep foreign hosts', () => {
   assert.deepEqual(redirectUrls(['https://a.example/x'], 'http://127.0.0.1:3101'), ['https://a.example/x', 'http://127.0.0.1:3101/**']);
 });
@@ -90,4 +104,67 @@ test('config.jsonc is rewritten with comments, trailing commas and slashes in st
   assert.equal(out.auth.site_url, 'http://127.0.0.1:3101');
   assert.deepEqual(out.auth.additional_redirect_urls, ['https://example.com/a//b', 'http://127.0.0.1:3101/**']);
   assert.equal(stripJsonComments('{"a": "x // y"}'), '{"a": "x // y"}');
+});
+
+test('comments inside arrays preserve subsequent TOML sections and strings (#14)', () => {
+  const [shard] = layoutShards(1, 'abcd1234', { app: 3100, supabase: 24000, step: 10 });
+  const rewrite = s => shardConfigToml(s, shard, 'http://127.0.0.1:3101');
+  const input = String.raw`[api]
+schemas = [
+  "public", # main
+  "escaped\"#]",
+]
+[db]
+port = 54322
+[auth]
+additional_redirect_urls = [
+  "https://example.org/a#b", # keep
+]
+[studio]
+enabled = true
+[other]
+name = "untouched"`.replaceAll('\n', '\r\n');
+  const out = rewrite(input);
+  assert.match(out, /port = 24012/);
+  assert.match(out, /shadow_port = 24013/);
+  assert.match(out, /site_url = "http:\/\/127.0.0.1:3101"/);
+  assert.ok(out.includes('https://example.org/a#b'));
+  assert.ok(out.endsWith('[other]\r\nname = "untouched"'));
+  assert.throws(() => rewrite('[api]\nschemas = ["x"\n[db]\nport = 5'));
+  assert.throws(() => rewrite('[db]\nport=123\nport=234'));
+  assert.deepEqual(JSON.parse(stripJsonComments('{"a":"a,]b","b":"x,}y",/*ok*/}')), {a:'a,]b',b:'x,}y'});
+});
+
+test('unsupported config fails before provisioning without changing source or printing values (#14)', async t => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { supabaseProvider } = await import('../src/providers/supabase.mjs');
+  const { resolveConfig } = await import('../src/config.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'ss-config-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cfg = resolveConfig(root, {});
+  mkdirSync(cfg.paths.supabase);
+  for (const [name, source] of [
+    ['config.toml', '[api]\nschemas = ["sensitive"'],
+    ['config.toml', '[auth]\nsite_url = """sensitive"""'],
+    ['config.toml', '[auth]\nadditional_redirect_urls = [1] # sensitive'],
+    ['config.toml', 'db = "sensitive"\n[db]\nport=123'],
+    ['config.toml', '[db]\n[db.port]\nvalue="sensitive"'],
+    ['config.toml', '[db]\nport=1.5'],
+    ['config.jsonc', '{"api": [],"value":"sensitive"}'],
+    ['config.jsonc', '{"db": {"port":"sensitive"}}'],
+    ['config.jsonc', '{"auth": {"site_url":123}}'],
+    ['config.jsonc', '{"db": {}, "db": {"value":"sensitive"}}'],
+    ['config.jsonc', '{"db":{"port":123, /* duplicate */ "p\\u006frt":321}}'],
+    ['config.jsonc', '{"value":"sensitive"} /*'],
+  ]) {
+    const file = join(cfg.paths.supabase, name);
+    writeFileSync(file, source);
+    const [check] = supabaseProvider.checkFiles(cfg);
+    assert.equal(check.level, 'fail');
+    assert.doesNotMatch(check.detail, /sensitive/);
+    assert.equal(readFileSync(file, 'utf8'), source);
+    rmSync(file);
+  }
 });
