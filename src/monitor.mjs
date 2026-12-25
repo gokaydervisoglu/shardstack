@@ -1,27 +1,83 @@
 import path from 'node:path';
 import { availableMemoryGiB, cpuTemperatureC, cpuThreads, isAlive, platform } from './platform.mjs';
 import { listRegisteredRuns, readJson } from './state.mjs';
-import { cpuSampler, dockerSample, listeners, processes, tree } from './monitor-probes.mjs';
+import { collectTrackedResources, cpuSampler, dockerSample, listeners, processes, tree } from './monitor-probes.mjs';
+import { sanitizePhases } from './metrics.mjs';
 import { runIdOfProject } from './plan.mjs';
 
-const round = n => Math.round(n * 10) / 10;
+const round = (n) => Math.round(n * 10) / 10;
 const sum = (rows, key) => rows ? round(rows.reduce((n, row) => n + row[key], 0)) : null;
+const sanitizeDisplayName = (value) => {
+  if (typeof value !== 'string') return null;
+  const clean = value.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim();
+  return clean ? clean.slice(0, 120) : null;
+};
+
+/**
+ * Resolves an inert display name per run:
+ * 1. Explicit configured `projectName` (sanitized) when provided at run startup.
+ * 2. Otherwise `basename(root)`, automatically disambiguating collisions across distinct roots
+ *    sharing the same basename (e.g. `app-a/tests` vs `app-b/tests`).
+ * Never used for filtering, locks, or cleanup ownership.
+ */
+export function resolveDisplayNames(entries) {
+  const names = new Map();
+  const fallbackByBase = new Map();
+  for (const entry of entries) {
+    const explicit = sanitizeDisplayName(entry.data?.projectName ?? entry.projectName);
+    if (explicit) {
+      names.set(entry.runId, explicit);
+      continue;
+    }
+    const base = sanitizeDisplayName(path.basename(entry.root || '')) || 'unknown';
+    if (!fallbackByBase.has(base)) fallbackByBase.set(base, []);
+    fallbackByBase.get(base).push(entry);
+  }
+  for (const [base, group] of fallbackByBase.entries()) {
+    const distinctRoots = [...new Set(group.map((e) => e.root))];
+    if (distinctRoots.length <= 1) {
+      for (const e of group) names.set(e.runId, base);
+      continue;
+    }
+    const splitParts = (p) => String(p || '').split(/[\\/]+/).filter(Boolean);
+    const rootParts = new Map(distinctRoots.map((r) => [r, splitParts(r)]));
+    for (const e of group) {
+      const parts = rootParts.get(e.root) ?? [base];
+      let depth = 2;
+      let candidate = parts.slice(-depth).join('/');
+      while (depth < parts.length) {
+        const collides = distinctRoots.some((other) => other !== e.root && (rootParts.get(other) ?? []).slice(-depth).join('/') === candidate);
+        if (!collides) break;
+        depth++;
+        candidate = parts.slice(-depth).join('/');
+      }
+      names.set(e.runId, sanitizeDisplayName(candidate) || base);
+    }
+  }
+  return names;
+}
 
 function readStatus(entry) {
   if (typeof entry.runDir !== 'string') return null;
   const data = readJson(path.join(entry.runDir, 'status.json'), null);
   if (data?.runId !== entry.runId || data.schemaVersion !== 1 || !Array.isArray(data.shards)) return null;
-  if (!data.shards.every(s => Number.isInteger(s?.index) && s.ports && s.pids && s.projectId === `ss_${entry.runId}_${s.index}`)) return null;
+  if (!data.shards.every((s) => Number.isInteger(s?.index) && s.ports && s.pids && s.projectId === `ss_${entry.runId}_${s.index}`)) return null;
   return data;
 }
 
 function progress(dir, index) {
   const data = readJson(path.join(dir, `shard-${index}`, 'progress.json'), null);
   if (!data || !Number.isInteger(data.completed)) return null;
-  return Object.fromEntries(['total', 'completed', 'passed', 'failed', 'skipped', 'flaky', 'todo'].map(k => [k, Number.isInteger(data[k]) ? data[k] : null]));
+  const base = Object.fromEntries(['total', 'completed', 'passed', 'failed', 'skipped', 'flaky', 'todo'].map((k) => [k, Number.isInteger(data[k]) ? data[k] : null]));
+  if (Number.isInteger(data.filesPlanned)) {
+    base.filesPlanned = data.filesPlanned;
+    base.filesCompleted = Number.isInteger(data.filesCompleted) ? data.filesCompleted : 0;
+  }
+  return base;
 }
 
-export function snapshot(entries, { rows, ports, docker, now = Date.now(), root, run }) {
+export function snapshot(entries, { rows, ports, docker, tracked = null, now = Date.now(), root, run }) {
+  const displayNames = resolveDisplayNames(entries);
   const claims = new Map();
   const live = new Set();
   for (const { alive, runId, data } of entries) {
@@ -40,7 +96,7 @@ export function snapshot(entries, { rows, ports, docker, now = Date.now(), root,
     const state = !alive && !departed ? 'stale' : data?.state ?? 'unknown';
     const started = data?.started ?? Date.parse(startedAt);
     const portConflicts = [];
-    const shards = (data?.shards ?? []).map(s => {
+    const shards = (data?.shards ?? []).map((s) => {
       const { index, projectId, plannedMs, cleanup } = s;
       const roots = alive ? Object.values(s.pids).filter(Number.isInteger) : [];
       const members = rows ? tree(rows, roots) : null;
@@ -56,28 +112,57 @@ export function snapshot(entries, { rows, ports, docker, now = Date.now(), root,
       for (const [name, port] of Object.entries(s.ports)) {
         const binding = ports?.get(port);
         const listener = binding?.pid ?? null;
-        const owned = item?.ports.has(port) || (listener && members?.some(p => p.pid === listener));
-        const others = alive ? claims.get(port).filter(id => id !== `${runId}/${index}/${name}`) : [];
+        const owned = item?.ports.has(port) || (listener && members?.some((p) => p.pid === listener));
+        const others = alive ? claims.get(port).filter((id) => id !== `${runId}/${index}/${name}`) : [];
         const foreign = alive && !owned && listener && members && (name === 'app' || !binding.docker) && !s.ended;
         const conflict = others.length ? `overlap ${others.join(', ')}` : foreign ? `pid ${listener}` : null;
         if (conflict) portConflicts.push({ index, name, port, reason: conflict });
         const status = conflict ? 'conflict' : owned ? 'bound' : ports?.has(port) ? 'listening' : ports ? 'free' : 'unknown';
         bindings[name] = { port, status, listener, conflict };
       }
-      if (s.conflict && !portConflicts.some(c => c.index === index)) portConflicts.push({ index, reason: 'port in use during setup' });
+      if (s.conflict && !portConflicts.some((c) => c.index === index)) portConflicts.push({ index, reason: 'port in use during setup' });
+      const phases = sanitizePhases(s.phases);
+      const testPhase = phases?.test;
+      const testElapsedMs = testPhase?.durationMs != null
+        ? testPhase.durationMs
+        : (testPhase?.startedAt != null ? Math.max(0, (s.ended ?? now) - testPhase.startedAt) : null);
+      const trackedRecs = tracked?.get(projectId);
+      const tracking = item?.tracking ?? (trackedRecs?.length ? {
+        registered: trackedRecs.length,
+        observed: trackedRecs.filter((r) => r.mode !== 'cleanup').length,
+        cleanupEligible: trackedRecs.filter((r) => r.mode === 'cleanup').length,
+        matched: null,
+        coverage: 'unknown',
+      } : null);
       return {
         index, projectId, state: s.state, elapsedMs: (s.ended ?? now) - started, plannedMs,
+        testElapsedMs,
         stepMs: s.stepStarted ? (s.ended ?? now) - s.stepStarted : null,
-        pids: s.pids, ports: bindings, resources, progress: ['testing', 'passed', 'failed', 'aborted', 'setup_failed'].includes(s.state) ? progress(runDir, index) : null,
+        phases,
+        pids: s.pids, ports: bindings, resources,
+        progress: ['testing', 'passed', 'failed', 'aborted', 'setup_failed'].includes(s.state) ? progress(runDir, index) : null,
+        ...(tracking ? { tracking } : {}),
         cleanup: { state: cleanup, remainingProcesses: members?.length ?? roots.filter(isAlive).length,
           containers: docker && !departed ? item?.containers ?? 0 : null,
           volumes: docker && !departed ? item?.volumes ?? 0 : null,
           networks: docker && !departed ? item?.networks ?? 0 : null },
       };
     });
-    runs.push({ runId, root: cwd, pid, alive, startedAt, state, provider: data?.provider ?? null, runner: data?.runner ?? null,
+    runs.push({
+      runId,
+      root: cwd,
+      projectName: displayNames.get(runId) ?? path.basename(cwd || ''),
+      pid,
+      alive,
+      startedAt,
+      state,
+      provider: data?.provider ?? null,
+      runner: data?.runner ?? null,
       scheduler: data?.scheduler ?? null,
-      elapsedMs: (data?.ended ?? now) - started, portConflicts, shards });
+      elapsedMs: (data?.ended ?? now) - started,
+      portConflicts,
+      shards,
+    });
   }
   const staleLeftovers = docker ? { containers: 0, networks: 0, volumes: 0 } : null;
   for (const [key, item] of docker ?? []) {
@@ -97,20 +182,11 @@ export function createMonitor({ once, docker = true, root, run } = {}) {
   let pending;
   let next = 0;
   return async () => {
-    if (docker && !pending && Date.now() >= next) {
-      next = Date.now() + 3000;
-      const id = generation;
-      pending = dockerSample().catch(() => null).then(value => {
-        if (id === generation) sample = value;
-        pending = null;
-      });
-    }
-    if (once) await pending;
     const registry = listRegisteredRuns();
-    const entries = (registry ?? [...previous.values()]).map(entry => ({
+    const entries = (registry ?? [...previous.values()]).map((entry) => ({
       ...entry, data: readStatus(entry) ?? previous.get(entry.runId)?.data,
     }));
-    const current = new Map(entries.map(e => [e.runId, e]));
+    const current = new Map(entries.map((e) => [e.runId, e]));
     for (const e of previous.values()) {
       if (!current.has(e.runId) && e.alive) {
         entries.push({ ...e, data: readStatus(e) ?? e.data, alive: false, departed: true });
@@ -120,10 +196,20 @@ export function createMonitor({ once, docker = true, root, run } = {}) {
       }
     }
     previous = current;
-    const active = entries.some(e => e.alive && e.data);
+    const tracked = collectTrackedResources(entries);
+    if (docker && !pending && Date.now() >= next) {
+      next = Date.now() + 3000;
+      const id = generation;
+      pending = dockerSample(tracked).catch(() => null).then((value) => {
+        if (id === generation) sample = value;
+        pending = null;
+      });
+    }
+    if (once) await pending;
+    const active = entries.some((e) => e.alive && e.data);
     const [rows, ports] = await Promise.all([active ? processes() : null, active ? listeners() : null]);
-    const roots = entries.flatMap(e => e.alive && e.data ? e.data.shards.flatMap(s => Object.values(s.pids)) : []);
+    const roots = entries.flatMap((e) => e.alive && e.data ? e.data.shards.flatMap((s) => Object.values(s.pids)) : []);
     await sampleCpu(rows, roots);
-    return { ...snapshot(entries, { rows, ports, docker: registry ? sample : null, root, run }), registryReadable: !!registry };
+    return { ...snapshot(entries, { rows, ports, docker: registry ? sample : null, tracked, root, run }), registryReadable: !!registry };
   };
 }

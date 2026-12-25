@@ -6,7 +6,14 @@ import { createMonitor } from '../monitor.mjs';
 const duration = ms => ms == null ? '-' : Math.floor(ms / 60000) + ':' + String(Math.floor(ms / 1000) % 60).padStart(2, '0');
 const symbols = { bound: '+', listening: '~', free: '.', conflict: '!', unknown: '?' };
 const pad = (value, width) => String(value ?? '-').padEnd(width);
-const clean = text => text.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+const clean = text => text.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ');
+
+function formatShardProgress(p) {
+  if (!p) return '-';
+  if (p.total > 0) return `${p.completed}/${p.total}`;
+  if (p.filesPlanned > 0) return `${p.filesCompleted ?? 0}/${p.filesPlanned}f ${p.completed}t`;
+  return `${p.completed}/?`;
+}
 
 export function render(frame, { detail = 'all', width = Infinity } = {}) {
   const { host, runs, staleLeftovers: stale } = frame;
@@ -20,7 +27,8 @@ export function render(frame, { detail = 'all', width = Infinity } = {}) {
   if (!runs.length) lines.push('No matching runs.');
   if (stale && Object.values(stale).some(Boolean)) lines.push(`! Stale: ${stale.containers} containers, ${stale.networks} networks, ${stale.volumes} volumes. Check shardstack clean.`);
   for (const r of runs) {
-    lines.push('', `${r.runId}  ${r.state}  ${duration(r.elapsedMs)}  PID ${r.pid}  ${r.provider ?? '-'}/${r.runner ?? '-'}  ${basename(r.root)}`);
+    const label = r.projectName || basename(r.root);
+    lines.push('', `${r.runId}  ${r.state}  ${duration(r.elapsedMs)}  PID ${r.pid}  ${r.provider ?? '-'}/${r.runner ?? '-'}  ${label}`);
     if (r.scheduler?.state === 'waiting' && r.scheduler.reason) {
       lines.push(`  ⏳ ${r.scheduler.mode}: ${r.scheduler.reason}`);
     } else if (r.scheduler?.allocation) {
@@ -34,15 +42,23 @@ export function render(frame, { detail = 'all', width = Infinity } = {}) {
       const completed = progress.reduce((n, p) => n + p.completed, 0);
       const filled = Math.max(0, Math.min(20, Math.floor(20 * completed / total)));
       lines.push('    ' + '█'.repeat(filled) + '░'.repeat(20 - filled) + ` ${completed}/${total} tests`);
+    } else if (progress.length && progress.some(p => p?.filesPlanned > 0)) {
+      const filesPlanned = progress.reduce((n, p) => n + (p?.filesPlanned ?? 0), 0);
+      const filesCompleted = progress.reduce((n, p) => n + (p?.filesCompleted ?? 0), 0);
+      const observedTests = progress.reduce((n, p) => n + (p?.completed ?? 0), 0);
+      const filled = filesPlanned > 0 ? Math.max(0, Math.min(20, Math.floor(20 * filesCompleted / filesPlanned))) : 0;
+      lines.push('    ' + '█'.repeat(filled) + '░'.repeat(20 - filled) + ` ${filesCompleted}/${filesPlanned} files (${observedTests} tests)`);
     }
-    if (r.shards.length) lines.push(' #  STATE              TESTS     TIME/EST     CPU%   MiB    APP    DB');
+    if (r.shards.length) lines.push(' #  STATE              PROGRESS     TIME/EST     CPU%   MiB    APP    DB');
     for (const s of r.shards) {
       const { progress: p, resources: res, cleanup: c } = s;
       const port = v => v ? v.port + symbols[v.status] : '-';
-      const tests = p ? p.completed + '/' + (p.total ?? '?') : '-';
+      const tests = formatShardProgress(p);
       const cpu = res.totalCpuPct ?? res.hostCpuPct;
       const ram = res.totalRamMiB ?? res.hostRamMiB;
-      lines.push(' ' + pad(s.index, 3) + pad(s.state, 19) + pad(tests, 10) + pad(duration(s.elapsedMs) + '/' + duration(s.plannedMs), 13)
+      const shownElapsed = s.testElapsedMs != null ? s.testElapsedMs : s.elapsedMs;
+      const estTag = s.testElapsedMs != null ? duration(s.plannedMs) : `~${duration(s.plannedMs)}`;
+      lines.push(' ' + pad(s.index, 3) + pad(s.state, 19) + pad(tests, 13) + pad(duration(shownElapsed) + '/' + estTag, 13)
         + pad(cpu, 7) + pad(ram == null ? '-' : Math.round(ram), 7) + pad(port(s.ports.app), 7) + port(s.ports.db));
       const ids = Object.entries(s.pids).map(([role, id]) => role + '=' + id).join(' ');
       if (ids || c.state !== 'idle') lines.push(`    ${ids}  cleanup ${c.state}  processes ${c.remainingProcesses}`);
@@ -50,7 +66,8 @@ export function render(frame, { detail = 'all', width = Infinity } = {}) {
         lines.push('    ' + Object.entries(s.ports).map(([k, v]) => k + '=' + port(v) + (v.listener ? '@' + v.listener : '')).join(' '));
       }
       if (detail === 'docker' || detail === 'all') {
-        lines.push(`    Docker ${res.dockerCpuPct ?? '-'}% ${res.dockerRamMiB ?? '-'} MiB  containers ${c.containers ?? '?'}  networks ${c.networks ?? '?'}  volumes ${c.volumes ?? '?'}`);
+        const trackInfo = s.tracking ? `  tracked ${s.tracking.matched ?? '?'}/${s.tracking.registered} (${s.tracking.coverage})` : '';
+        lines.push(`    Docker ${res.dockerCpuPct ?? '-'}% ${res.dockerRamMiB ?? '-'} MiB  containers ${c.containers ?? '?'}  networks ${c.networks ?? '?'}  volumes ${c.volumes ?? '?'}${trackInfo}`);
       }
     }
   }

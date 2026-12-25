@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFil
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commandProblems, fill, redactSecrets } from '../env.mjs';
+import { TRACK_CLEANUP_ENV, TRACK_FILE_ENV, TRACK_OWNER_FILE_ENV, TRACK_PROJECT_ENV, trackedOwnerFile } from '../docker-tracking.mjs';
 import { listTests } from '../inventory.mjs';
 import { exited, startProcess, startTree } from '../platform.mjs';
 import { ENV, playwrightCli } from '../playwright.mjs';
@@ -198,10 +199,16 @@ export async function listSuite(config, { pwSearchDirs, env }) {
 export async function runShardTests(config, { shard, total, runId, runDir, shardDir, files, appUrl, env, pwSearchDirs, values, shardContext, track, log, secrets = [] }) {
   const runner = config.runner;
   const reportJson = path.join(shardDir, 'report.json');
+  const projectId = shard.projectId ?? (runId && shard.index ? `ss_${runId}_${shard.index}` : '');
+  const trackingEnv = {
+    [TRACK_FILE_ENV]: path.join(shardDir, 'docker-resources.jsonl'),
+    [TRACK_CLEANUP_ENV]: config.dockerTracking?.allowCleanup ? '1' : '0',
+    ...(projectId ? { [TRACK_PROJECT_ENV]: projectId, [TRACK_OWNER_FILE_ENV]: trackedOwnerFile(projectId) } : {}),
+  };
 
   if (runner.type === 'playwright') {
     const pwEnv = {
-      ...env, SHARDSTACK_PROGRESS_FILE: path.join(shardDir, 'progress.json'),
+      ...env, ...trackingEnv, SHARDSTACK_PROGRESS_FILE: path.join(shardDir, 'progress.json'),
       [ENV.files]: JSON.stringify(files), [ENV.appUrl]: appUrl, [ENV.outputDir]: path.join(shardDir, 'test-results'),
       [ENV.reportJson]: reportJson, [ENV.blobDir]: path.join(runDir, 'blob'), [ENV.runId]: runId,
       [ENV.index]: String(shard.index), [ENV.total]: String(total), PLAYWRIGHT_HTML_OPEN: 'never',
@@ -235,6 +242,7 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
     ];
     const runnerEnv = {
       ...env,
+      ...trackingEnv,
       [ENV.appUrl]: appUrl,
       [ENV.runId]: runId,
       [ENV.index]: String(shard.index),
@@ -270,6 +278,7 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
   const logFile = log('command');
   const runnerEnv = {
     ...env,
+    ...trackingEnv,
     [ENV.appUrl]: appUrl,
     [ENV.runId]: runId,
     [ENV.index]: String(shard.index),

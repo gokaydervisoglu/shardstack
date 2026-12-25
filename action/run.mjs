@@ -5,11 +5,66 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 const env = process.env;
-const read = file => JSON.parse(readFileSync(file, 'utf8'));
+const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
+
+const ALLOWED_STATES = new Set(['passed', 'failed', 'setup_failed', 'aborted', 'cancelled']);
+const ALLOWED_CLEANUP = new Set(['done', 'incomplete', 'not_started']);
+const ALLOWED_PHASES = new Set(['queue_wait', 'db', 'services', 'migrate', 'seed', 'build', 'app_start', 'test', 'cleanup']);
+const ALLOWED_DIAG_CATEGORIES = new Set(['assertion', 'timeout', 'browser', 'network', 'db', 'resource', 'setup', 'unknown']);
 
 function output(name, value) {
   if (/[\r\n]/.test(String(value))) throw new Error('Invalid output path');
   appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`);
+}
+
+function sanitizePhases(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [name, p] of Object.entries(raw)) {
+    if (!ALLOWED_PHASES.has(name) || !p || typeof p !== 'object') continue;
+    const dur = Number.isFinite(p.durationMs) && p.durationMs >= 0 ? Math.round(p.durationMs) : null;
+    const status = typeof p.status === 'string' && ['running', 'ok', 'failed', 'skipped', 'aborted', 'cancelled', 'incomplete'].includes(p.status)
+      ? p.status : 'unknown';
+    out[name] = { durationMs: dur, status, ...(p.combined === true ? { combined: true } : {}) };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function sanitizeDiagnostics(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const cats = {};
+  if (raw.categories && typeof raw.categories === 'object') {
+    for (const [k, v] of Object.entries(raw.categories)) {
+      if (ALLOWED_DIAG_CATEGORIES.has(k) && Number.isSafeInteger(v) && v > 0) cats[k] = v;
+    }
+  }
+  const possibleInfraFailures = Number.isSafeInteger(raw.possibleInfraFailures) && raw.possibleInfraFailures >= 0
+    ? raw.possibleInfraFailures : 0;
+  return Object.keys(cats).length || possibleInfraFailures ? { categories: cats, possibleInfraFailures } : null;
+}
+
+function sanitizePhaseSummary(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const phases = {};
+  if (raw.phases && typeof raw.phases === 'object') {
+    for (const [name, p] of Object.entries(raw.phases)) {
+      if (!ALLOWED_PHASES.has(name) || !p || typeof p !== 'object') continue;
+      phases[name] = {
+        wallMs: Number.isFinite(p.wallMs) ? Math.round(p.wallMs) : null,
+        sumMs: Number.isFinite(p.sumMs) ? Math.round(p.sumMs) : null,
+        maxMs: Number.isFinite(p.maxMs) ? Math.round(p.maxMs) : null,
+        count: Number.isSafeInteger(p.count) ? p.count : 0,
+        skipped: Number.isSafeInteger(p.skipped) ? p.skipped : 0,
+        ...(p.combined === true ? { combined: true } : {}),
+      };
+    }
+  }
+  return {
+    cliWallMs: Number.isFinite(raw.cliWallMs) ? Math.round(raw.cliWallMs) : null,
+    shardsWallMs: Number.isFinite(raw.shardsWallMs) ? Math.round(raw.shardsWallMs) : null,
+    runnerWallMs: Number.isFinite(raw.runnerWallMs) ? Math.round(raw.runnerWallMs) : null,
+    phases,
+  };
 }
 
 function report(id, code, receivedSignal = null) {
@@ -32,24 +87,57 @@ function report(id, code, receivedSignal = null) {
     `### ShardStack · ${id} · exit ${code}`, '',
     `${passed} passed · ${failed} failed · ${skipped} skipped · ${Number(summary.counts.todo ?? 0)} todo · ${flaky} flaky · ${missing} missing · ${summary.durationMs} ms`, '',
   ];
+  const diagnostics = sanitizeDiagnostics(summary.diagnostics);
+  if (diagnostics && Object.keys(diagnostics.categories).length) {
+    const diagParts = Object.entries(diagnostics.categories).map(([k, n]) => `${k}: ${n}`).join(', ');
+    lines.push(`Diagnostic categories (non-binding): ${diagParts}`, '');
+  }
   const incomplete = Array.isArray(summary.cleanupFailed) ? summary.cleanupFailed.filter(Number.isSafeInteger) : [];
   if (incomplete.length) lines.push(`Cleanup incomplete on shards ${incomplete.join(', ')}. Inspect resources and run "npx shardstack clean" before reuse.`, '');
-  // status.json is best-effort. Only numeric counters and known states enter the public report.
+  const phaseSummary = sanitizePhaseSummary(summary.metrics);
+  // status.json is best-effort. Only numeric counters and allow-listed states/categories enter the public report.
   try {
     const status = read(path.join(dir, 'status.json'));
     if (status.runId !== id) throw new Error('Run status mismatch');
-    const shards = status.shards.map(s => {
-      const state = ['passed', 'failed', 'setup_failed', 'aborted', 'cancelled'].includes(s.state) ? s.state : 'unknown';
-      const cleanup = ['done', 'incomplete', 'not_started'].includes(s.cleanup) ? s.cleanup : 'unknown';
-      return { index: Number(s.index), state, cleanup, conflict: s.conflict === true,
-        elapsedMs: s.ended - status.started, testStartedAt: ['passed', 'failed'].includes(state) ? s.stepStarted : null,
-        testMs: ['passed', 'failed'].includes(state) ? s.ended - s.stepStarted : null };
+    const shards = status.shards.map((s) => {
+      const state = ALLOWED_STATES.has(s.state) ? s.state : 'unknown';
+      const cleanup = ALLOWED_CLEANUP.has(s.cleanup) ? s.cleanup : 'unknown';
+      const phases = sanitizePhases(s.phases);
+      const testMs = phases?.test?.durationMs ?? (['passed', 'failed'].includes(state) && Number.isFinite(s.ended) && Number.isFinite(s.stepStarted) ? s.ended - s.stepStarted : null);
+      return {
+        index: Number(s.index),
+        state,
+        cleanup,
+        conflict: s.conflict === true,
+        elapsedMs: Number.isFinite(s.ended) && Number.isFinite(status.started) ? s.ended - status.started : null,
+        testStartedAt: ['passed', 'failed'].includes(state) ? (phases?.test?.startedAt ?? s.stepStarted ?? null) : null,
+        dbMs: phases?.db?.durationMs ?? null,
+        buildMs: phases?.build?.durationMs ?? null,
+        testMs,
+        cleanupMs: phases?.cleanup?.durationMs ?? null,
+        ...(phases ? { phases } : {}),
+      };
     });
     const artifact = path.join(dir, 'shard-metrics.json');
-    writeFileSync(artifact, JSON.stringify({ runId: id, durationMs: summary.durationMs, shards }, null, 2), { flag: 'wx', mode: 0o600 });
+    const payload = {
+      runId: id,
+      durationMs: summary.durationMs,
+      ...(phaseSummary ? { phaseSummary } : {}),
+      ...(diagnostics ? { diagnostics } : {}),
+      shards,
+    };
+    writeFileSync(artifact, JSON.stringify(payload, null, 2), { flag: 'wx', mode: 0o600 });
     output('shard-report', artifact);
-    lines.push('| Shard | State | Elapsed ms | Test ms | Port conflict | Cleanup |', '|---:|---|---:|---:|---|---|');
-    for (const s of shards) lines.push(`| ${s.index} | ${s.state} | ${s.elapsedMs} | ${s.testMs ?? '—'} | ${s.conflict} | ${s.cleanup} |`);
+    const hasPhaseCols = shards.some((s) => s.dbMs !== null || s.buildMs !== null || s.cleanupMs !== null);
+    if (hasPhaseCols) {
+      lines.push('| Shard | State | Elapsed ms | DB ms | Build ms | Test ms | Cleanup ms | Port conflict | Cleanup |', '|---:|---|---:|---:|---:|---:|---:|---|---|');
+      for (const s of shards) {
+        lines.push(`| ${s.index} | ${s.state} | ${s.elapsedMs ?? '—'} | ${s.dbMs ?? '—'} | ${s.buildMs ?? '—'} | ${s.testMs ?? '—'} | ${s.cleanupMs ?? '—'} | ${s.conflict} | ${s.cleanup} |`);
+      }
+    } else {
+      lines.push('| Shard | State | Elapsed ms | Test ms | Port conflict | Cleanup |', '|---:|---|---:|---:|---|---|');
+      for (const s of shards) lines.push(`| ${s.index} | ${s.state} | ${s.elapsedMs ?? '—'} | ${s.testMs ?? '—'} | ${s.conflict} | ${s.cleanup} |`);
+    }
   } catch {
     lines.push('Shard metrics unavailable.');
   }
@@ -66,7 +154,7 @@ async function main() {
   const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'inherit'], env: { ...env, NO_COLOR: '1' } });
   const exit = new Promise((resolve, reject) => {
     child.once('error', reject);
-    child.once('close', code => resolve(code ?? 2));
+    child.once('close', (code) => resolve(code ?? 2));
   });
   let receivedSignal = null;
   const forward = (signal) => {

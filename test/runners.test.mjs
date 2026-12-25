@@ -130,7 +130,7 @@ test('node-test reporter catches failures, mixed pass+unreasoned skips, and synt
       pwSearchDirs: [tmp], values: {}, shardContext: {}, track, log,
     });
     const progress = JSON.parse(readFileSync(path.join(shardDir, 'progress.json'), 'utf8'));
-    assert.deepEqual(progress, { total: null, completed: 2, passed: 1, failed: 0, skipped: 1, flaky: 0 });
+    assert.deepEqual(progress, { total: null, completed: 2, passed: 1, failed: 0, skipped: 1, flaky: 0, filesPlanned: 1, filesCompleted: 1 });
     const vSkip = evaluate({
       planned: ['node-test|mixed-skip.test.mjs|mixed-skip.test.mjs'], runId: 'abcd1234',
       shards: [{ index: 1, ...rSkip }], skips: 'reason', sourceStart: null, sourceEnd: null,
