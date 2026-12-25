@@ -134,25 +134,32 @@ export function shardConfigSource(pwConfig) {
 }
 
 /**
- * Wraps the exported Next config in withShardBuild(). Returns null when the file has no export this
- * can rewrite safely.
+ * Wraps the exported Next config in a conditional `withShardBuild()` loader so production builds
+ * without `devDependencies` (and `shardstack` uninstalled) load the original config unchanged (#35).
+ * Returns null when the file has no single export this can rewrite safely.
  */
 export function wrapNextConfig(source, file) {
   if (source.includes('withShardBuild')) return source;
-  const cjs = file.endsWith('.cjs') || (/module\.exports\s*=/.test(source) && !/export\s+default/.test(source));
+  const trimmed = source.trimEnd();
+  const cjs = file.endsWith('.cjs') || (/module\.exports\s*=/.test(trimmed) && !/export\s+default/.test(trimmed));
   if (cjs) {
-    const m = /module\.exports\s*=\s*([\s\S]*?);?\s*$/.exec(source.trimEnd());
+    const cjsMatches = [...trimmed.matchAll(/\bmodule\.exports\s*=/g)];
+    if (cjsMatches.length !== 1) return null;
+    const m = /module\.exports\s*=\s*([\s\S]*?);?\s*$/.exec(trimmed);
     if (!m) return null;
-    return `${source.slice(0, m.index)}module.exports = require('shardstack/next').withShardBuild(${m[1].trim().replace(/;$/, '')});\n`;
+    const expr = m[1].trim().replace(/;$/, '');
+    return `${trimmed.slice(0, m.index)}const __shardstackConfig = ${expr};\nmodule.exports = process.env.SHARDSTACK_BUILD_DIR\n  ? require('shardstack/next').withShardBuild(__shardstackConfig)\n  : __shardstackConfig;\n`;
   }
-  const m = /export\s+default\s+([\s\S]*?);?\s*$/.exec(source.trimEnd());
+  if (/\bexport\s*\{[^}]*\bas\s+default\b/.test(trimmed)) return null;
+  const esmMatches = [...trimmed.matchAll(/\bexport\s+default\b/g)];
+  if (esmMatches.length !== 1) return null;
+  const m = /export\s+default\s+([\s\S]*?);?\s*$/.exec(trimmed);
   if (!m) return null;
-  const imp = "import { withShardBuild } from 'shardstack/next';\n";
-  const body = `${source.slice(0, m.index)}export default withShardBuild(${m[1].trim().replace(/;$/, '')});\n`;
-  const lastImport = [...body.matchAll(/^import[^\n]*(?:\n(?!import)[^\n]*?from[^\n]*)?;?\n/gm)].at(-1);
-  if (!lastImport) return imp + body;
-  const at = lastImport.index + lastImport[0].length;
-  return body.slice(0, at) + imp + body.slice(at);
+  const expr = m[1].trim().replace(/;$/, '');
+  const isTs = /\.m?ts$/.test(file);
+  const sig = isTs ? '(phase: string, ctx: unknown)' : '(phase, ctx)';
+  const pkgLine = isTs ? "      const pkg = 'shardstack/next';\n      const { withShardBuild } = await import(pkg);\n" : "      const { withShardBuild } = await import('shardstack/next');\n";
+  return `${trimmed.slice(0, m.index)}const __shardstackConfig = ${expr};\nexport default process.env.SHARDSTACK_BUILD_DIR\n  ? async ${sig} => {\n${pkgLine}      const wrapped = withShardBuild(__shardstackConfig);\n      return typeof wrapped === 'function' ? wrapped(phase, ctx) : wrapped;\n    }\n  : __shardstackConfig;\n`;
 }
 
 export async function initCommand({ root, provider: requestedProvider, yes = false, dryRun = false, force = false, nextWrap = true }) {
@@ -220,7 +227,9 @@ export async function initCommand({ root, provider: requestedProvider, yes = fal
   say(`  playwright: ${rel(root, found.pwConfig)}\n`);
   if (!changes.length) say(green('Nothing to change; this repository is set up.'));
   for (const c of changes) say(`  ${c.kind === 'create' ? green('+ create') : yellow('~ ' + c.kind)} ${rel(root, c.file)}${c.note ? dim(`  (${c.note})`) : ''}`);
-  if (manualNext) say(yellow(`\n! ${rel(root, manualNext)}: could not find "export default"; wrap the exported config in withShardBuild() from "shardstack/next" yourself.`));
+  if (manualNext) {
+    say(yellow(`\n! ${rel(root, manualNext)}: could not safely rewrite a single default/module export; guard "shardstack/next" with process.env.SHARDSTACK_BUILD_DIR manually so production loads without devDependencies.`));
+  }
   if (!changes.length || dryRun) return manualNext ? 1 : 0;
   const edits = changes.some((c) => c.kind !== 'create');
   if (edits && !yes) {

@@ -30,11 +30,28 @@ export function userPassEnvValues(parent, passEnv = [], shadowed = {}) {
 }
 
 /**
+ * Computes stable absolute per-run and per-shard output paths under `outDir` (#34).
+ * User artifacts belong in `shardOutputDir` (`.../shard-<n>/artifacts`), separate from ShardStack
+ * control files (`report.json`, `status.json`, logs).
+ */
+export function shardOutputPaths(outDir, runId, shardIndex) {
+  const runDir = path.resolve(outDir, 'runs', String(runId));
+  const shardDir = path.join(runDir, `shard-${shardIndex}`);
+  const shardOutputDir = path.join(shardDir, 'artifacts');
+  return { runDir, shardDir, shardOutputDir };
+}
+
+/**
  * Values a shard's env templates can use.
  * When `provider` is omitted, defaults to the Supabase placeholder shape for backwards compatibility.
  */
 export function placeholders(shard, stack, run, provider = null, config = null) {
   const app = `http://127.0.0.1:${shard.web}`;
+  const outRoot = config?.paths?.out ?? run.outDir ?? path.resolve('.shardstack');
+  const computed = shardOutputPaths(outRoot, run.runId, shard.index);
+  const runDir = run.runDir ?? computed.runDir;
+  const shardDir = run.shardDir ?? computed.shardDir;
+  const shardOutputDir = run.shardOutputDir ?? computed.shardOutputDir;
   const base = {
     'app.url': app,
     'app.port': String(shard.web),
@@ -42,6 +59,9 @@ export function placeholders(shard, stack, run, provider = null, config = null) 
     'shard.index': String(shard.index),
     'shard.total': String(run.total),
     'run.id': run.runId,
+    'run.dir': runDir,
+    'shard.dir': shardDir,
+    'shard.outputDir': shardOutputDir,
   };
   if (provider) {
     return {
@@ -579,7 +599,7 @@ export function dryPlaceholders(portsOrConfig, provider = null) {
       ...(Object.keys(svcPorts).length ? { services: svcPorts } : {}),
     };
     const creds = provider.dryCredentials(shard, config);
-    return placeholders(shard, creds, { runId: 'dryrun00', total: 1 }, provider, config);
+    return placeholders(shard, creds, { runId: 'dryrun00', total: 1, outDir: config?.paths?.out ?? path.resolve(config?.outDir ?? '.shardstack') }, provider, config);
   }
   const ports = portsOrConfig;
   const basePort = ports.database ?? ports.supabase;
@@ -590,5 +610,5 @@ export function dryPlaceholders(portsOrConfig, provider = null) {
     anonKey: 'shardstack-dry-run', serviceRoleKey: 'shardstack-dry-run', publishableKey: 'shardstack-dry-run',
     secretKey: 'shardstack-dry-run', jwtSecret: 'shardstack-dry-run', mailUrl: `http://127.0.0.1:${api + 5}`,
   };
-  return placeholders(shard, stack, { runId: 'dryrun00', total: 1 });
+  return placeholders(shard, stack, { runId: 'dryrun00', total: 1, outDir: path.resolve('.shardstack') });
 }

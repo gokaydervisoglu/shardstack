@@ -32,6 +32,9 @@ Options for monitor:
   --jsonl           stream newline-delimited JSON
   --no-docker       skip Docker queries
 
+Options for clean:
+  --networks           also remove idle reusable slot networks owned by this user
+
 Options for init:
   --provider <name> database provider: supabase, mariadb or mysql
   --yes             apply changes to existing files without asking
@@ -54,7 +57,7 @@ async function main() {
       shards: { type: 'string' }, files: { type: 'string' }, provider: { type: 'string' },
       scheduler: { type: 'string' }, 'wait-timeout': { type: 'string' },
       'dry-run': { type: 'boolean' }, yes: { type: 'boolean', short: 'y' },
-      force: { type: 'boolean' }, 'no-next-wrap': { type: 'boolean' }, cwd: { type: 'string' },
+      force: { type: 'boolean' }, 'no-next-wrap': { type: 'boolean' }, networks: { type: 'boolean' }, cwd: { type: 'string' },
       help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
     },
   });
@@ -87,7 +90,7 @@ async function main() {
     }
     case 'monitor': return (await import('../src/commands/monitor.mjs')).monitorCommand({ ...values, root: values.cwd ? root : undefined });
     case 'doctor': return (await import('../src/commands/doctor.mjs')).doctorCommand({ root });
-    case 'clean': return (await import('../src/commands/clean.mjs')).cleanCommand({ root });
+    case 'clean': return (await import('../src/commands/clean.mjs')).cleanCommand({ root, networks: values.networks });
     case 'init': return (await import('../src/commands/init.mjs')).initCommand({ root, provider: values.provider, yes: values.yes, dryRun: values['dry-run'], force: values.force, nextWrap: !values['no-next-wrap'] });
     default: console.error(`unknown command "${command}"\n\n${HELP}`); return 2;
   }

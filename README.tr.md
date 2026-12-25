@@ -178,6 +178,22 @@ Action projedeki CLI’ı çalıştırır ve GitHub Job Summary’ye sonuçları
 
 Çıktılar `exit-code`, `run-id`, `summary-path` ve mevcutsa `report-path` ile `shard-report` (shard metrikleri JSON dosyası) alanlarını içerir. Dosyaları ayrıca yüklemezseniz runner’da kalır. Ayrılmış Linux runner’larında `sample-host: 'true'` ile sistem genelindeki CPU ve RAM ölçümlerini `host-report` üzerinden alabilirsiniz.
 
+Temiz CI checkout’larında doğrulanmış süre geçmişini saklamak için (#36) isteğe bağlı `timing-cache` girdisini açabilirsiniz (depo, suite, runner profili ve şema sürümüne göre ayrılır; anahtarlar her koşuda yenilenir; yalnızca doğrulanmış ölçümler kaydedilir; rapor, log ve sırlar önbelleğe alınmaz; güvenilmeyen fork / `pull_request_target` bağlamları yazamaz; önbellekte test adları yer alır):
+
+```yaml
+      - uses: gokaydervisoglu/shardstack@action-v1.0.0 # veya timing-cache içeren yeni Action sürümü
+        with:
+          shards: '3'
+          timing-cache: 'true'
+          # Self-hosted kalıcı dizin (actions/cache atlanır):
+          # timing-cache-dir: /var/cache/shardstack-timings
+          # İsteğe bağlı donanım profili:
+          # timing-cache-profile: self-hosted-4cpu
+          # Kapatmak için 'false', yalnızca okumak için 'restore-only' kullanın.
+```
+
+> **Not:** Action ve npm CLI sürümleri birbirinden bağımsız yayımlanır. Durumsuz koşular için `timing-cache-save: 'never'` veya `timing-cache: 'false'` ayarlayabilirsiniz.
+
 ## Playwright Entegrasyonu
 
 `playwright.shard.config.ts`, mevcut Playwright yapılandırmanızı `shardConfig(base)` ile sarmalar:
@@ -196,15 +212,25 @@ export default shardConfig(base);
 
 ## Next.js Entegrasyonu
 
-`next.config.*` dosyanızdaki export'u `shardstack/next` üzerinden `withShardBuild()` ile sarmalayın:
+`devDependencies` (ve `shardstack`) kurulu olmayan production derlemelerinin orijinal yapılandırmayı sorunsuz yükleyebilmesi için `shardstack/next` modülünü `process.env.SHARDSTACK_BUILD_DIR` kontrolüyle yükleyin (`shardstack init` bu kalıbı otomatik yazar):
 
 ```ts
-import { withShardBuild } from 'shardstack/next';
+// next.config.ts (Next.js tarafından CommonJS olarak derlenir)
+import type { NextConfig } from 'next';
 
-export default withShardBuild(nextConfig);
+const nextConfig: NextConfig = { reactStrictMode: true };
+
+export default process.env.SHARDSTACK_BUILD_DIR
+  ? async (phase: string, ctx: unknown) => {
+      const pkg = 'shardstack/next';
+      const { withShardBuild } = await import(pkg);
+      const wrapped = withShardBuild(nextConfig);
+      return typeof wrapped === 'function' ? wrapped(phase, ctx) : wrapped;
+    }
+  : nextConfig;
 ```
 
-`shardstack run` dışında `withShardBuild()` hiçbir şeyi değiştirmez (`next dev` ve `next build` eskisi gibi çalışır). Shard koşusunda her shard için ayrı `distDir` ve izole TypeScript yapılandırması ayarlar.
+CommonJS (`next.config.cjs`) için `process.env.SHARDSTACK_BUILD_DIR ? require('shardstack/next').withShardBuild(nextConfig) : nextConfig`, ESM (`next.config.mjs`) için `await import('shardstack/next')` kullanın. Statik üst düzey import `shardstack` kuruluyken çalışmaya devam eder ancak `shardstack doctor` uyarı verir. `shardstack run` dışında yapılandırma hiç değişmez; shard koşusunda her shard kendi `distDir` ve izole TypeScript ayarını alır.
 
 ## Özel Framework Desteği ve Build Atlama
 
@@ -251,6 +277,9 @@ export default defineConfig({
 | `seed` | `null` | Veritabanı (ve varsa `migrate`) sonrası shard başına çalışan komut |
 | `ports` | `app: 3100, database: 24000 (supabase) / 33100 (mysql/mariadb), autoReplan: false` | Temel portlar, adım (`ports.supabase` alias olarak korunur) ve sabitlenmemiş port grupları için isteğe bağlı otomatik yeniden planlama |
 | `network.poolCapacity` | `null` | İsteğe bağlı bilinen Docker bridge ağ havuzu kapasitesi (belirtilmezse ve Docker bildirmezse bilinmiyor olarak raporlanır) |
+| `network.reuse` | `false` | Koşular arasında boşta kalan port-slot/kullanıcı bazlı loopback bridge ağlarını (`shardstack-<owner>-<port>`) yeniden kullanır; boşta olanları `shardstack clean --networks` ile silin |
+| `network.subnetPool` | `null` | ShardStack’in oluşturduğu ağlar için isteğe bağlı açık IPv4 CIDR havuzu (`{ base: '10.220.0.0/16', size: 24 }`) |
+| `supabase.auth` | `{ redirectMode: 'preserve', originMap: {}, adaptEmailTemplates: true }` | Redirect wildcard/origin koruma modu (`'preserve'` veya `'legacy'`), açık origin eşleme ve izole e-posta şablon/konu uyarlaması |
 | `shards.max` | `8` | Maksimum shard sayısı (`doctor` makine ve bilinen Docker ağ kapasitesine göre sınırlar) |
 | `shards.setupConcurrency` | `null` | Eşzamanlı shard setup aşamaları için isteğe bağlı üst sınır (`1..32` veya sınırsız için `null`) |
 | `shards.reserve.networks` | `2` | Ağ kapasitesi bilindiğinde ayrılan Docker bridge ağ payı (headroom) |
@@ -291,6 +320,15 @@ export default defineConfig({
 
 ShardStack dönüşümü veritabanını başlatmadan önce doğrular ve yalnızca shard kopyasını değiştirir. Eksik `api` ve `db` tabloları shard portlarıyla oluşturulur. `auth` bölümü varsa eksik `site_url` eklenir. TOML için tırnaksız anahtarlar, standart tablolar, tek satırlı metinler, ondalık sayılar, mantıksal değerler ve birden fazla satıra yayılan diziler desteklenir. Satır içi tablolar veya çok satırlı metinler gibi desteklenmeyen yapılar koşuyu durdurur. Desteklenen biçimi veya uyumlu bir CLI ile tek bir `config.jsonc` ya da `config.json` kullanın.
 
+- **Redirect doğruluğu (`supabase.auth.redirectMode`):** Varsayılan `'preserve'` modu wildcard desenlerini (`*`, `**`, kaçış karakterleri), sorgu/fragment kısımlarını, boş listeleri ve ayrı yerel portları fazladan `/**` eklemeden korur. Eski genel izin davranışına ihtiyaç duyan projeler geçiş sürecinde `supabase: { auth: { redirectMode: 'legacy' } }` ayarlayabilir.
+- **Açık origin eşleme ve e-posta şablonları (`supabase.auth.originMap`, `adaptEmailTemplates`):** Mümkün olduğunda yerel `{{ .SiteURL }}` ve `{{ .RedirectTo }}` değişkenlerini tercih edin. Sabit yerel adres içeren şablon ve konu alanları `<workdir>/supabase/.shardstack-templates/` altında oluşturulan özel kopyalarda uyarlanır (kaynak dosyalar değiştirilmez, sembolik bağlantı üzerinden yazılmaz ve proje kökü dışına çıkan yollar reddedilir). Çoklu origin için `originMap` (örn. `{ 'http://127.0.0.1:3001': '{service.admin.url}' }`) tanımlayın.
+
+### Yeniden kullanılabilir shard ağları ve Docker 28+ izole ağ geçitleri
+
+- `network: { reuse: true }` (isteğe bağlı) ayarlandığında boşta kalan, kullanıcı ve port slotu bazlı loopback bridge ağları (`shardstack-<owner>-<port>`) koşular arasında korunur; böylece ana makinedeki tarayıcılarda (örn. Linux Chrome) tekrarlanan bridge IP değişikliklerinden doğan `ERR_NETWORK_CHANGED` kopmaları önlenir. Dolu veya farklı sahiplik/bağlama ayarlı ağlar başlatmadan önce reddedilir. Koşu sonu temizliği ve düz `shardstack clean` bu ağları korur; boşta olanları silmek için `npx shardstack clean --networks` çalıştırın.
+- İzole `--internal` ağlar Docker 28+ üzerinde otomatik olarak `com.docker.network.bridge.gateway_mode_ipv4=isolated` kullanır (host IP adresi eklemez) ve eski motorlarda bu seçenek olmadan geri dönüş yapar.
+- Kalıcı ağlar Docker’ın varsayılan havuzunu dolduruyorsa `network: { subnetPool: { base: '10.220.0.0/16', size: 24 } }` ile çakışmayan alt ağlar tahsis edin.
+
 ## Environment Değişkenleri ve Çok Katmanlı Güvenlik
 
 `env`, `migrate`, `seed`, `app.build` ve `app.start` alanlarında kullanılabilen placeholder'lar:
@@ -298,7 +336,7 @@ ShardStack dönüşümü veritabanını başlatmadan önce doğrular ve yalnızc
 - İç ağ ve sidecar servisler: `{network.internal}`, `{service.<name>.container}`, `{service.<name>.port}`, `{service.<name>.url}`
 - Test çalıştırıcıları: varsayılan `runner: { type: 'playwright' }`; ayrıca `{ type: 'node-test', dir, pattern, concurrency }` ve `{ type: 'command', command, dir, pattern }` desteklenir (yalnızca veritabanı testleri için `app.start: null` kullanılabilir)
 - Supabase: `{supabase.url}`, `{supabase.dbUrl}`, `{supabase.anonKey}`, `{supabase.serviceRoleKey}`, `{supabase.publishableKey}`, `{supabase.secretKey}`, `{supabase.jwtSecret}`, `{supabase.mailUrl}`
-- Shard ve uygulama: `{app.url}`, `{app.port}`, `{port}`, `{buildDir}`, `{shard.index}`, `{shard.total}`, `{run.id}`
+- Shard, uygulama ve çıktı dizinleri: `{app.url}`, `{app.port}`, `{port}`, `{buildDir}`, `{shard.index}`, `{shard.total}`, `{run.id}`, `{run.dir}`, `{shard.dir}`, `{shard.outputDir}` (`.../shard-<n>/artifacts`, shard adımlarından önce oluşturulur ve `SHARDSTACK_RUN_DIR`, `SHARDSTACK_SHARD_DIR`, `SHARDSTACK_SHARD_OUTPUT_DIR` ortam değişkenleri olarak aktarılır; `doctor`/dry-run dizin oluşturmadan yolları çözer; kontrol dosyaları `{shard.dir}` altında ayrı korunur)
 
 ShardStack, bir shard'ın canlı veya yerel geliştirme veritabanına yanlışlıkla bağlanmasını birden fazla bağımsız katmanla engeller:
 1. **Yerel Docker doğrulaması:** Uzak `DOCKER_HOST` ve uzak Docker context'leri (`ssh://`, uzak `tcp://`) reddedilir; migration veya testler başlamadan önce shard'ın `127.0.0.1:<port>` loopback ucunun MySQL/MariaDB protokolüyle yanıt verdiği doğrulanır.
@@ -317,7 +355,7 @@ ShardStack, bir shard'ın canlı veya yerel geliştirme veritabanına yanlışl�
 | `shardstack run` | `--shards <n>`, `--files a,b`, `--scheduler independent\|exclusive\|shared`, `--wait-timeout <sec>`, `--dry-run` (yalnızca plan), `--cwd <dir>` |
 | `shardstack monitor` | Aynı kullanıcıya ait koşuları izler. Çıktı seçenekleri `--once`, `--json`, `--jsonl` |
 | `shardstack doctor` | Node.js, Docker, sağlayıcı araç/dosyaları, güvenlik, Playwright, makine kapasitesi ve artıkları kontrol eder |
-| `shardstack clean` | Yarım kalan koşulardan kalan tüm sağlayıcılara ait Docker stack/konteyner, ağ, volume, build klasörü ve kilitleri temizler |
+| `shardstack clean` | `--networks` (bu kullanıcıya ait boşta kalan yeniden kullanılabilir slot ağlarını da siler); yarım kalan koşulardan kalan tüm sağlayıcılara ait Docker stack/konteyner, ağ, volume, build klasörü ve kilitleri temizler |
 | `shardstack init` | `--provider supabase\|mariadb\|mysql`, `--yes`, `--dry-run`, `--force`, `--no-next-wrap` |
 
 ### Canlı izleme

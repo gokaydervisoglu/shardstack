@@ -2,6 +2,20 @@
 
 All notable changes to `shardstack` are documented in this file.
 
+## [0.7.0] - 2026-12-25
+
+### Changed
+- **Supabase redirect preservation default (#32):** `supabase.auth.redirectMode` now defaults to `'preserve'`, preserving wildcard patterns (`*`, `**`, escapes), queries, fragments, empty lists and distinct local ports without silently appending `/**` or collapsing multiple local origins. Set `supabase: { auth: { redirectMode: 'legacy' } }` to keep the old catch-all behavior during migration.
+
+### Added
+- **Supabase explicit origin mapping & isolated email template adaptation (#32, #33):** Added `supabase.auth.originMap` (supports `{app.url}` and `{service.<name>.url}`) and `supabase.auth.adaptEmailTemplates` (default `true`). Rewrites configured origins in Auth email `subject` fields and isolated copies of `content_path` templates under the shard workdir (`./supabase/.shardstack-templates/`) without touching source files or following symlinks outside the project root.
+- **Stable per-run and per-shard output paths (#34):** Exposed `{run.dir}`, `{shard.dir}` and `{shard.outputDir}` (`.../shard-<n>/artifacts`, created cleanly before shard steps and kept separate from control files) plus `SHARDSTACK_RUN_DIR`, `SHARDSTACK_SHARD_DIR` and `SHARDSTACK_SHARD_OUTPUT_DIR` env vars across `env`, `migrate`, `seed`, `app.build`, `app.start`, runners, and `doctor` dry checks.
+- **Opt-in GitHub Action timing history cache (#36):** Added `timing-cache` (`'false'` | `'true'` | `'restore-only'`), `timing-cache-dir`, `timing-cache-key-prefix`, `timing-cache-profile`, and `timing-cache-save` inputs (plus `timing-cache-hit` / `timing-cache-saved` outputs) backed by `action/timing-cache.mjs`. Restores validated timings before planning, rotates cache keys, persists only verified measurements (never reports, logs or secrets), blocks untrusted fork/`pull_request_target` writes, and degrades gracefully without affecting test verdicts.
+- **Reusable shard networks & Docker 28+ isolated internal gateways (#38):** Added opt-in `network.reuse` (default `false`) to keep idle per-slot, per-OS-user loopback-bound bridge networks (`shardstack-<owner>-<port>`) across runs, configurable `network.subnetPool` IPv4 CIDR allocation, explicit occupied/ownership checks, and `shardstack clean --networks` to remove idle reusable networks. Air-gapped `--internal` networks automatically use `com.docker.network.bridge.gateway_mode_ipv4=isolated` on Docker 28+ with fallback on older engines.
+
+### Fixed
+- **Production-safe Next.js config loading without devDependencies (#35):** `shardstack init` now wraps `next.config.*` exports (TS/ESM/CJS) behind `process.env.SHARDSTACK_BUILD_DIR` using lazy dynamic `import()`/`require()` so production builds without `shardstack` installed load the original config unchanged. `shardstack doctor` warns on unconditional static imports/requires and rejects multiple default/module exports safely with manual guidance.
+
 ## [0.6.0] - 2026-12-25
 
 ### Added

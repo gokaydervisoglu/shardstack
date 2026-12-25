@@ -5,11 +5,12 @@ import { readdirSync } from 'node:fs';
 import { buildRoot, removeBuilds } from '../build.mjs';
 import { findConfigFile, loadConfig } from '../config.mjs';
 import { cleanupStaleTracked } from '../docker-tracking.mjs';
+import { findReusableNetworks, removeReusableNetworks } from '../networks.mjs';
 import { findAllStale, removeAllStale } from '../providers/index.mjs';
 import { cleanStaleLock, liveRunIds } from '../state.mjs';
 import { dim, green, red, say, yellow } from '../ui.mjs';
 
-export async function cleanCommand({ root }) {
+export async function cleanCommand({ root, networks: cleanNetworks = false }) {
   const live = liveRunIds();
   const removed = removeAllStale(findAllStale(live));
   const tracked = cleanupStaleTracked(live);
@@ -17,6 +18,19 @@ export async function cleanCommand({ root }) {
   removed.volumes += tracked.volumes;
   removed.networks += tracked.networks;
   removed.errors.push(...tracked.errors);
+  if (cleanNetworks) {
+    const reusable = removeReusableNetworks();
+    removed.networks += reusable.removed;
+    removed.errors.push(...reusable.errors);
+    if (reusable.total || reusable.removed) {
+      say(`Reusable networks: ${reusable.removed} removed${reusable.skipped ? `, ${reusable.skipped} skipped (active)` : ''}.`);
+    }
+  } else {
+    const kept = findReusableNetworks();
+    if (kept.length) {
+      say(dim(`Reusable networks kept: ${kept.length} (run "npx shardstack clean --networks" to remove idle ones).`));
+    }
+  }
   say(`Docker: ${removed.containers} containers, ${removed.volumes} volumes, ${removed.networks} networks removed.`);
   for (const err of removed.errors) say(yellow(`  ! ${err}`));
   if (!findConfigFile(root)) {

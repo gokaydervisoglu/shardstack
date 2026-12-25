@@ -9,6 +9,7 @@ import { existsSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from './env.mjs';
+import { createInternalNetwork } from './networks.mjs';
 import { OWN_PROJECT_ID } from './plan.mjs';
 import { abortableSleep, checkPortFree } from './platform.mjs';
 import { run } from './proc.mjs';
@@ -144,6 +145,24 @@ export function validateNetworkAndServices(c, rawUser, problems) {
       if (net.poolCapacity !== undefined && net.poolCapacity !== null) {
         if (!Number.isInteger(net.poolCapacity) || net.poolCapacity < 1 || net.poolCapacity > 4096) {
           problems.push('network.poolCapacity must be an integer between 1 and 4096 (or null)');
+        }
+      }
+      if (net.reuse !== undefined && typeof net.reuse !== 'boolean') {
+        problems.push('network.reuse must be a boolean');
+      }
+      if (net.subnetPool !== undefined && net.subnetPool !== null) {
+        if (typeof net.subnetPool !== 'object' || Array.isArray(net.subnetPool)) {
+          problems.push('network.subnetPool must be an object with { base, size? } or null');
+        } else {
+          const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(String(net.subnetPool.base ?? '').trim());
+          const octets = m ? m.slice(1, 5).map(Number) : null;
+          const prefix = m ? Number(m[5]) : -1;
+          const size = net.subnetPool.size === undefined ? 24 : Number(net.subnetPool.size);
+          if (!m || octets.some((o) => o > 255) || prefix < 0 || prefix > 30) {
+            problems.push('network.subnetPool.base must be a valid IPv4 CIDR block (e.g. "10.220.0.0/16")');
+          } else if (!Number.isInteger(size) || size < prefix || size > 30 || size - prefix > 16) {
+            problems.push('network.subnetPool.size must be an integer between the base prefix and 30');
+          }
         }
       }
     }
@@ -456,17 +475,18 @@ export async function startShardServices(shard, { config, values, fill, fillEnv,
     checkAbort();
     if (internalNet) {
       if (!preallocatedNetworks?.has(internalNet)) {
-        const created = await run('docker', [
-          'network', 'create', '--driver', 'bridge', '--internal',
-          '--label', `${MANAGED_LABEL}=true`,
-          '--label', `${OWNER_LABEL}=${owner}`,
-          '--label', `${PROJECT_LABEL}=${shard.projectId}`,
-          '--label', `${INTERNAL_NET_LABEL}=true`,
-          '--label', `${ROOT_LABEL}=${config.root}`,
-          internalNet,
-        ], { env, timeoutMs: 20000, signal });
-        if (created.aborted) throw new Error('run stopped');
-        if (created.code !== 0) throw new Error(`docker network create (${internalNet}) failed: ${tail(created.err || created.out, 5)}`);
+        let dockerVersion = null;
+        try {
+          const ver = await run('docker', ['info', '--format', '{{.ServerVersion}}'], { env, timeoutMs: 10000, signal });
+          if (ver.code === 0) dockerVersion = ver.out.trim();
+        } catch { /* unknown version -> isolated gateway with automatic fallback */ }
+        await createInternalNetwork(internalNet, shard, {
+          root: config.root,
+          env,
+          owner,
+          dockerVersion,
+          signal,
+        });
       }
 
       const netCheck = await run('docker', ['network', 'inspect', internalNet], { env, timeoutMs: 10000, signal });

@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { buildCacheSpec, restoreTimingCache, saveTimingCache } from './timing-cache.mjs';
 
 const env = process.env;
 const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
@@ -74,7 +75,7 @@ function report(id, code, receivedSignal = null) {
     output('run-id', id);
     const reason = receivedSignal ? `terminated after ${receivedSignal}` : 'no summary written';
     appendFileSync(env.GITHUB_STEP_SUMMARY, `### ShardStack · ${id} · exit ${code}\n\nRun aborted (${reason}).\n`);
-    return;
+    return null;
   }
   const summary = read(file);
   if (summary.runId !== id || summary.exitCode !== code) throw new Error('Run summary mismatch');
@@ -142,9 +143,36 @@ function report(id, code, receivedSignal = null) {
     lines.push('Shard metrics unavailable.');
   }
   appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+  return summary;
 }
 
 async function main() {
+  const outDir = path.resolve(env.INPUT_OUT_DIR || '.shardstack');
+  const cacheSpec = buildCacheSpec({
+    cwd: process.cwd(),
+    outDir: env.INPUT_OUT_DIR || '.shardstack',
+    workingDir: env.INPUT_WORKING_DIR || '.',
+    prefix: env.INPUT_TIMING_CACHE_KEY_PREFIX || 'shardstack-timings',
+    profile: env.INPUT_TIMING_CACHE_PROFILE || '',
+    mode: env.INPUT_TIMING_CACHE || 'false',
+    saveMode: env.INPUT_TIMING_CACHE_SAVE || 'auto',
+    cacheDir: env.INPUT_TIMING_CACHE_DIR || '',
+    env,
+  });
+  const stagingFile = env.TIMING_CACHE_STAGING_FILE || '';
+  if (cacheSpec.enabled) {
+    try {
+      const restored = restoreTimingCache({ outDir, stagingFile, spec: cacheSpec });
+      output('timing-cache-hit', String(restored.hit));
+      if (restored.warning) console.warn(`ShardStack Action: ${restored.warning}`);
+    } catch (error) {
+      output('timing-cache-hit', 'false');
+      console.warn(`ShardStack Action: timing cache restore skipped (${error.message})`);
+    }
+  } else {
+    output('timing-cache-hit', 'false');
+  }
+
   const require = createRequire(path.resolve('package.json'));
   const manifest = require.resolve('shardstack/package.json');
   const cli = path.resolve(path.dirname(manifest), read(manifest).bin.shardstack);
@@ -179,8 +207,22 @@ async function main() {
     process.off('SIGTERM', forward);
   }
   output('exit-code', code);
-  if (id) report(id, code, receivedSignal);
+  let summary = null;
+  if (id) summary = report(id, code, receivedSignal);
   else appendFileSync(env.GITHUB_STEP_SUMMARY, `### ShardStack · no run started · exit ${code}${receivedSignal ? ` (${receivedSignal})` : ''}\n`);
+  if (cacheSpec.enabled) {
+    try {
+      const saved = saveTimingCache({ outDir, runId: id ?? null, summary, code, stagingFile, spec: cacheSpec });
+      output('timing-cache-saved', String(saved.saved));
+      if (saved.saved && stagingFile) output('timing-cache-key', cacheSpec.saveKey);
+      if (saved.warning) console.warn(`ShardStack Action: ${saved.warning}`);
+    } catch (error) {
+      output('timing-cache-saved', 'false');
+      console.warn(`ShardStack Action: timing cache save skipped (${error.message})`);
+    }
+  } else {
+    output('timing-cache-saved', 'false');
+  }
   return code;
 }
 
