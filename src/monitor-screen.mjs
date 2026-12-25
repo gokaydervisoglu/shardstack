@@ -82,10 +82,18 @@ export function screen(frame, { width = 80, height = 24, selected = 0, cursor, o
   }
   function meter(p, length) {
     if (!p) return muted('—');
-    if (!p.total) return p.completed + ' done';
-    const filled = Math.max(0, Math.min(length, Math.round(length * p.completed / p.total)));
-    const paint = p.failed ? red : p.completed === p.total ? green : accent;
-    return (length ? paint('━'.repeat(filled)) + muted('─'.repeat(length - filled)) + ' ' : '') + p.completed + '/' + p.total;
+    if (p.total > 0) {
+      const filled = Math.max(0, Math.min(length, Math.round(length * p.completed / p.total)));
+      const paint = p.failed ? red : p.completed === p.total ? green : accent;
+      return (length ? paint('━'.repeat(filled)) + muted('─'.repeat(length - filled)) + ' ' : '') + p.completed + '/' + p.total;
+    }
+    if (p.filesPlanned > 0) {
+      const done = p.filesCompleted ?? 0;
+      const filled = Math.max(0, Math.min(length, Math.round(length * done / p.filesPlanned)));
+      const paint = p.failed ? red : done === p.filesPlanned ? green : accent;
+      return (length ? paint('━'.repeat(filled)) + muted('─'.repeat(length - filled)) + ' ' : '') + `${done}/${p.filesPlanned}f ${p.completed}t`;
+    }
+    return p.completed + ' done';
   }
   const port = v => {
     if (!v) return muted('—');
@@ -122,7 +130,7 @@ export function screen(frame, { width = 80, height = 24, selected = 0, cursor, o
     const current = r.runId === focus.runId;
     const runStart = body.length;
     if (current) focusStart = runStart;
-    const title = (current ? accent('› ') : '  ') + bold(safe(basename(r.root))) + '  ' + muted(safe(r.runId));
+    const title = (current ? accent('› ') : '  ') + bold(safe(r.projectName || basename(r.root))) + '  ' + muted(safe(r.runId));
     const phase = state(r.state) + '  ' + time(r.elapsedMs);
     line(sides(clip(title, Math.max(10, w - size(phase) - 2)), phase));
     const meta = muted(safe(r.provider) + ' / ' + safe(r.runner) + '   PID ' + safe(r.pid));
@@ -132,6 +140,14 @@ export function screen(frame, { width = 80, height = 24, selected = 0, cursor, o
       const total = progress.reduce((n, p) => n + p.total, 0);
       const failed = progress.some(p => p.failed);
       line(sides(meta, meter({ completed, total, failed }, 14) + ' tests'));
+    } else if (progress.length && progress.some(p => p?.filesPlanned > 0)) {
+      const filesCompleted = progress.reduce((n, p) => n + (p?.filesCompleted ?? 0), 0);
+      const filesPlanned = progress.reduce((n, p) => n + (p?.filesPlanned ?? 0), 0);
+      const observedTests = progress.reduce((n, p) => n + (p?.completed ?? 0), 0);
+      const failed = progress.some(p => p?.failed);
+      const filled = filesPlanned > 0 ? Math.max(0, Math.min(14, Math.round(14 * filesCompleted / filesPlanned))) : 0;
+      const paint = failed ? red : filesCompleted === filesPlanned ? green : accent;
+      line(sides(meta, paint('━'.repeat(filled)) + muted('─'.repeat(14 - filled)) + ` ${filesCompleted}/${filesPlanned} files (${observedTests} tests)`));
     } else line(meta);
     if (r.scheduler?.state === 'waiting' && r.scheduler.reason) {
       wrap('  ', [amber('⏳ ' + safe(r.scheduler.mode) + ': ' + safe(r.scheduler.reason))]);
@@ -161,13 +177,14 @@ export function screen(frame, { width = 80, height = 24, selected = 0, cursor, o
       const id = chosen ? style('1;7')('› ' + s.index + ' ') : tint('▌ ' + s.index);
       const load = cpu(res.totalCpuPct ?? res.hostCpuPct);
       const memory = ram(res.totalRamMiB ?? res.hostRamMiB);
-      const elapsed = time(s.elapsedMs);
+      const elapsed = time(s.testElapsedMs != null ? s.testElapsedMs : s.elapsedMs);
+      const est = s.testElapsedMs != null ? ' / ' + time(s.plannedMs) : ' / ~' + time(s.plannedMs);
       const app = port(s.ports.app), db = port(s.ports.db);
       if (compact) {
         line(sides(id + '  ' + state(s.state), elapsed));
         wrap(rail, [meter(p, w >= 50 ? 6 : 0), load, memory, 'app ' + app, 'db ' + db]);
       } else {
-        line(row(id, state(s.state), meter(p, bar), elapsed + (wide ? muted(' / ' + time(s.plannedMs)) : ''), load, memory, app, db));
+        line(row(id, state(s.state), meter(p, bar), elapsed + (wide ? muted(est) : ''), load, memory, app, db));
       }
       const notes = Object.entries(s.pids).map(([role, pid]) => muted(safe(role) + ' ' + safe(pid)));
       if (p?.failed) notes.push(red(p.failed + ' failed'));
@@ -181,6 +198,7 @@ export function screen(frame, { width = 80, height = 24, selected = 0, cursor, o
         safe(name) + ' ' + port(v) + (v.listener ? muted(' pid ' + safe(v.listener)) : '')));
       if (detail === 'docker') wrap(rail, [muted('Docker'), cpu(res.dockerCpuPct), ram(res.dockerRamMiB),
         (c.containers ?? '?') + ' containers', (c.networks ?? '?') + ' networks', (c.volumes ?? '?') + ' volumes',
+        ...(s.tracking ? [`tracked ${s.tracking.matched ?? '?'}/${s.tracking.registered} (${s.tracking.coverage})`] : []),
         c.remainingProcesses + ' host processes']);
       if (chosen) focusEnd = body.length;
     }

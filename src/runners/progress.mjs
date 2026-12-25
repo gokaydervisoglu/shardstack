@@ -1,8 +1,23 @@
 import { writeJson } from '../state.mjs';
 
-export function progressWriter(total = null) {
+/**
+ * Writes throttled progress telemetry to `SHARDSTACK_PROGRESS_FILE`.
+ * For Playwright, `total` is the known test count and retries replace the prior outcome.
+ * For `node-test`, `total` remains `null` (dynamic test count per file) while `filesPlanned` and
+ * `filesCompleted` track file completion separately without mixing units or double-counting files.
+ */
+export function progressWriter(total = null, { filesPlanned = null } = {}) {
   const file = process.env.SHARDSTACK_PROGRESS_FILE;
-  const counts = { total, completed: 0, passed: 0, failed: 0, skipped: 0, flaky: 0 };
+  const completedFiles = new Set();
+  const counts = {
+    total,
+    completed: 0,
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    flaky: 0,
+    ...(Number.isInteger(filesPlanned) ? { filesPlanned, filesCompleted: 0 } : {}),
+  };
   let next = 0;
   function flush() {
     if (!file) return;
@@ -14,6 +29,12 @@ export function progressWriter(total = null) {
       if (previous) counts[previous]--;
       else counts.completed++;
       counts[outcome] = (counts[outcome] ?? 0) + 1;
+      if (Date.now() >= next) flush();
+    },
+    completeFile(relFile) {
+      if (!Number.isInteger(filesPlanned) || !relFile || completedFiles.has(relFile)) return;
+      completedFiles.add(relFile);
+      counts.filesCompleted = completedFiles.size;
       if (Date.now() >= next) flush();
     },
     flush,

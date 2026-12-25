@@ -4,6 +4,7 @@
 import { readdirSync } from 'node:fs';
 import { buildRoot, removeBuilds } from '../build.mjs';
 import { findConfigFile, loadConfig } from '../config.mjs';
+import { cleanupStaleTracked } from '../docker-tracking.mjs';
 import { findAllStale, removeAllStale } from '../providers/index.mjs';
 import { cleanStaleLock, liveRunIds } from '../state.mjs';
 import { dim, green, red, say, yellow } from '../ui.mjs';
@@ -11,6 +12,11 @@ import { dim, green, red, say, yellow } from '../ui.mjs';
 export async function cleanCommand({ root }) {
   const live = liveRunIds();
   const removed = removeAllStale(findAllStale(live));
+  const tracked = cleanupStaleTracked(live);
+  removed.containers += tracked.containers;
+  removed.volumes += tracked.volumes;
+  removed.networks += tracked.networks;
+  removed.errors.push(...tracked.errors);
   say(`Docker: ${removed.containers} containers, ${removed.volumes} volumes, ${removed.networks} networks removed.`);
   for (const err of removed.errors) say(yellow(`  ! ${err}`));
   if (!findConfigFile(root)) {

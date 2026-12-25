@@ -1,15 +1,17 @@
 // `shardstack run`: lists the suite, plans the shards, coordinates host capacity and active ports,
 // runs optional shared preflight once, pre-allocates isolated Docker networks with rollback, gives
 // every shard its own database instance, app build (when configured) and app server, runs tests in
-// parallel with unified cancellation and setup fail-fast, cleans up completely, and publishes
-// race-safe results.
+// parallel with unified cancellation, setup fail-fast, per-phase timing instrumentation, explicit
+// test Docker tracking, non-binding failure diagnostics, complete cleanup and race-safe publication.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createBuildDir, removeBuilds, restoreNextEnv, snapshotNextEnv, startApp, stopApp, waitForApp } from '../build.mjs';
 import { checkDocker, checkEnv, checkFiles, checkNode, checkProviderTools, checkResources, failed } from '../checks.mjs';
 import { loadConfig } from '../config.mjs';
+import { cleanupStaleTracked, cleanupTrackedResources, discardTrackedOwnerFile, readTrackedResources } from '../docker-tracking.mjs';
 import { baseEnv, commandProblems, dotEnvProblems, dryPlaceholders, envProblems, fill, fillEnv, passEnvProblems, placeholders, redactSecrets, userPassEnvValues } from '../env.mjs';
 import { sourceFingerprint } from '../fingerprint.mjs';
+import { aggregatePhaseMetrics, createPhaseTracker, RUN_PHASES, SHARD_PHASES } from '../metrics.mjs';
 import { createStatus } from '../monitor-state.mjs';
 import { networksPerShard, preallocateShardNetworks } from '../networks.mjs';
 import { BUILD_DIR_ENV } from '../next.mjs';
@@ -17,7 +19,7 @@ import { filesByProject, layoutShards, planShards, selectFiles } from '../plan.m
 import { abortableSleep, checkPortFree, cpuTemperatureC, exited, startTree, stopTree } from '../platform.mjs';
 import { formatRangeOverlapWarning, resolvePortPlan } from '../ports.mjs';
 import { findAllStale, getProvider, removeAllStale } from '../providers/index.mjs';
-import { evaluate, timingsFrom } from '../report.mjs';
+import { evaluate, extractTimings } from '../report.mjs';
 import { listSuite, mergeRunnerReports, runShardTests } from '../runners/index.mjs';
 import { admitRun, PortConflictError, SchedulerTimeoutError } from '../scheduler.mjs';
 import { needsInternalNetwork, startShardServices, stopShardServices } from '../services.mjs';
@@ -211,6 +213,8 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   const needsAppLock = config.app.build !== null || config.app.framework === 'next';
   const runDir = path.join(config.paths.out, 'runs', runId);
   const started = Date.now();
+  const runPhases = createPhaseTracker(RUN_PHASES);
+  const shardTrackers = new Map();
   const runAbort = new AbortController();
   let aborted = null;
   let signalCount = 0;
@@ -261,7 +265,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     outLock = acquireLock(config.paths.out, runId);
     mkdirSync(runDir, { recursive: true, mode: 0o700 });
     runEntered = true;
-    unregister = registerRun(runId, root, runDir);
+    unregister = registerRun(runId, root, runDir, { projectName: config.name });
     status = createStatus(runDir, runId, config, layout, plan.shards);
     timeout = setTimeout(() => abort(`the run took longer than timeoutMin (${config.timeoutMin} min)`), config.timeoutMin * 60000);
     timeout.unref?.();
@@ -269,6 +273,9 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     // 3a. Host scheduler admission + active port preflight (#19, #21).
     if (config.scheduler.mode !== 'independent') {
       status.phase('waiting');
+      runPhases.start('scheduler_wait');
+    } else {
+      runPhases.skip('scheduler_wait');
     }
     let admitted = null;
     try {
@@ -287,6 +294,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
           say(yellow(`Waiting (${waitInfo.mode}): ${waitInfo.reason}`));
         },
       });
+      if (config.scheduler.mode !== 'independent') runPhases.end('scheduler_wait', { status: 'ok' });
       schedulerRelease = admitted.release;
       count = admitted.count;
       layout = admitted.layout;
@@ -312,6 +320,9 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
         shards: plan.shards.map((s) => ({ index: s.index, ms: s.ms, groups: s.groups })),
       });
     } catch (error) {
+      if (config.scheduler.mode !== 'independent') {
+        runPhases.end('scheduler_wait', { status: aborted || runAbort.signal.aborted ? 'aborted' : 'failed' });
+      }
       if (aborted || runAbort.signal.aborted) {
         printPlan(count, plan, layout, [], null);
       } else if (error instanceof PortConflictError) {
@@ -327,18 +338,29 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
 
     // 3b. Clean leftovers from crashed previous runs (never touches live runs).
     if (!fatalError && !aborted) {
-      const stale = findAllStale(liveRunIds());
+      runPhases.start('stale_cleanup');
+      const live = liveRunIds();
+      const stale = findAllStale(live);
       for (const error of stale.errors) say(yellow(redactSecrets(error)));
       if (stale.containers.length || stale.volumes.length || stale.networks.length) {
         const removed = removeAllStale(stale);
         for (const error of removed.errors.slice(stale.errors.length)) say(yellow(redactSecrets(error)));
         say(dim(`Removed leftovers of earlier runs: ${removed.containers} containers, ${removed.volumes} volumes, ${removed.networks} networks.`));
       }
+      const staleTracked = cleanupStaleTracked(live);
+      for (const error of staleTracked.errors) say(yellow(redactSecrets(error)));
+      if (staleTracked.containers || staleTracked.volumes || staleTracked.networks) {
+        say(dim(`Removed tracked test leftovers: ${staleTracked.containers} containers, ${staleTracked.volumes} volumes, ${staleTracked.networks} networks.`));
+      }
+      runPhases.end('stale_cleanup', { status: 'ok' });
+    } else {
+      runPhases.skip('stale_cleanup');
     }
 
     // 3c. Shared once-per-run preflight checks before any DB or build (#23).
     if (!fatalError && !aborted && config.preflight) {
       status.phase('preflight');
+      runPhases.start('preflight');
       const preflightRes = await runSharedPreflight(config.preflight, {
         cwd: config.root,
         env: env0,
@@ -346,9 +368,12 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
         children,
         signal: runAbort.signal,
       });
+      runPhases.end('preflight', { status: aborted ? 'aborted' : preflightRes ? 'failed' : 'ok' });
       if (preflightRes && !aborted) {
         fatalError = preflightRes;
       }
+    } else {
+      runPhases.skip('preflight');
     }
 
     // 3d. Pre-allocate ShardStack-owned Docker networks before starting any DB or build (#20).
@@ -357,6 +382,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
       status.phase('running');
       nextEnv = config.app.framework === 'next' ? snapshotNextEnv(appDir) : null;
       sourceStart = sourceFingerprint(root);
+      runPhases.start('network_prealloc');
       try {
         const prealloc = await preallocateShardNetworks(layout, {
           config,
@@ -366,7 +392,9 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
         });
         preallocatedNetworks = prealloc.created;
         rollbackPrealloc = prealloc.rollback;
+        runPhases.end('network_prealloc', { status: 'ok' });
       } catch (error) {
+        runPhases.end('network_prealloc', { status: aborted || error.code === 'RUN_ABORTED' ? 'aborted' : 'failed' });
         if (!aborted && error.code !== 'RUN_ABORTED') {
           if (error.rollbackErrors?.length) {
             say(yellow(`Network rollback warnings: ${error.rollbackErrors.join('; ')}`));
@@ -374,14 +402,20 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
           fatalError = { code: error.code || 'NETWORK_CREATE_FAILED', detail: error.message };
         }
       }
+    } else {
+      runPhases.skip('network_prealloc');
     }
 
-    // 3e. Execute shards in parallel (with optional setupConcurrency and failFastSetup).
+    // 3e. Execute shards in parallel (with optional setupConcurrency, failFastSetup & phase tracking).
     if (!fatalError && !aborted) {
+      runPhases.start('shards');
       for (const s of plan.shards) {
         const sh = layout[s.index - 1];
-        const workdir = path.join(runDir, `shard-${sh.index}`, 'stack');
-        stacks.add({ shard: sh, workdir });
+        const shardDir = path.join(runDir, `shard-${sh.index}`);
+        const workdir = path.join(shardDir, 'stack');
+        const tracker = createPhaseTracker(SHARD_PHASES);
+        shardTrackers.set(sh.index, tracker);
+        stacks.add({ shard: sh, workdir, shardDir, tracker });
       }
       // Once stacks are registered, teardown owns network cleanup (no duplicate prealloc rollback).
       rollbackPrealloc = null;
@@ -408,6 +442,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
         runDir,
         total: count,
         shard: layout[s.index - 1],
+        tracker: shardTrackers.get(s.index),
         files: filesByProject(s),
         children,
         setupChildren,
@@ -421,15 +456,31 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
         isAborted: () => aborted,
       })));
       results.push(...outcomes);
+      runPhases.end('shards', { status: aborted ? 'aborted' : outcomes.some((o) => o.setupError) ? 'failed' : 'ok' });
+    } else {
+      runPhases.skip('shards');
     }
   } finally {
     if (timeout) clearTimeout(timeout);
     if (status) status.phase('cleaning');
-    if (runEntered) say(dim('Cleaning up…'));
+    if (runEntered) {
+      say(dim('Cleaning up…'));
+      runPhases.start('cleanup');
+    }
     await Promise.all([...children].map((c) => stopTree(c, { graceMs: 5000 })));
     if (stacks.size) {
       cleanupFailed = await cleanupStacks([...stacks], {
         stopServices: stopShardServices,
+        cleanupTracked: (shard, shardDir) => {
+          const trackFile = shardDir ? path.join(shardDir, 'docker-resources.jsonl') : null;
+          const records = trackFile ? readTrackedResources(trackFile) : [];
+          const res = cleanupTrackedResources(records, {
+            projectId: shard.projectId,
+            allowCleanup: Boolean(config.dockerTracking?.allowCleanup),
+          });
+          if (!res.errors.length) discardTrackedOwnerFile(shard.projectId);
+          return res.errors;
+        },
         remove: (shard, workdir) => provider.remove(shard, { workdir, env: env0 }),
         update: status.update,
       });
@@ -439,6 +490,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     }
     if (config.app.build !== null && appLock) removeBuilds(appDir, runId);
     if (nextEnv) restoreNextEnv(nextEnv);
+    if (runEntered) runPhases.end('cleanup', { status: cleanupFailed.length ? 'incomplete' : 'ok' });
     // App mutations are complete; release appLock before final output publication.
     if (appLock) { appLock(); appLock = null; }
     // Release host scheduler reservation immediately once all Docker/app resources are torn down.
@@ -469,18 +521,33 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
           sourceStart,
           sourceEnd,
         };
-        const verdict = evaluateAndSaveTimings(evaluation, config.paths.out, all.map((t) => t.key), { lock: outLock });
-        const htmlReport = (!fatalError && !aborted && results.length)
-          ? await mergeRunnerReports(config, { appDir, pwSearchDirs, runDir, env: env0 })
-          : null;
+        const verdict = evaluateAndSaveTimings(evaluation, config.paths.out, all.map((t) => t.key), {
+          lock: outLock,
+          allowPrune: !files?.length,
+        });
+        let htmlReport = null;
+        if (!fatalError && !aborted && results.length && config.runner.type === 'playwright') {
+          runPhases.start('report_merge');
+          htmlReport = await mergeRunnerReports(config, { appDir, pwSearchDirs, runDir, env: env0 });
+          runPhases.end('report_merge', { status: 'ok' });
+        } else {
+          runPhases.skip('report_merge');
+        }
+        const endedAt = Date.now();
+        const metrics = aggregatePhaseMetrics(
+          [...shardTrackers.entries()].map(([index, tr]) => ({ index, phases: tr.snapshot() })),
+          { cliStartedAt: started, cliEndedAt: endedAt, runPhases: runPhases.snapshot(), provider: provider.name },
+        );
         const summary = {
           runId,
+          ...(config.name ? { projectName: config.name } : {}),
           cleanupFailed,
           provider: provider.name,
           startedAt: new Date(started).toISOString(),
-          durationMs: Date.now() - started,
+          durationMs: endedAt - started,
           shards: count,
           ...verdict,
+          metrics,
           htmlReport,
         };
         writeJson(path.join(runDir, 'summary.json'), summary);
@@ -499,21 +566,43 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   return exitCode;
 }
 
-export function evaluateAndSaveTimings(evaluation, outDir, existingKeys, { lock } = {}) {
+export function evaluateAndSaveTimings(evaluation, outDir, existingKeys, { lock, allowPrune = true } = {}) {
   const verdict = evaluate(evaluation);
-  const measured = timingsFrom(evaluation, verdict);
-  if (measured) saveTimings(outDir, measured, existingKeys, { lock });
+  const extracted = extractTimings(evaluation, verdict);
+  let saved = null;
+  const prune = Boolean(allowPrune && extracted.prune);
+  if (extracted.timings && (extracted.accepted > 0 || prune)) {
+    saved = saveTimings(outDir, extracted.timings, existingKeys, {
+      lock,
+      prune,
+      sources: extracted.sources,
+    });
+  }
+  verdict.timingStats = {
+    accepted: extracted.accepted,
+    rejected: extracted.rejected,
+    pruned: Boolean(saved && prune),
+    reason: extracted.reason,
+  };
   return verdict;
 }
 
-// Both cleanup steps must run even when one throws. Never copy provider output
-// into the verdict, which may be consumed by CI without optional status.json.
-export async function cleanupStacks(stacks, { stopServices, remove, update }) {
-  const results = await Promise.all(stacks.map(async ({ shard, workdir }) => {
+// All cleanup steps (sidecars, opt-in tracked test resources, provider stack) must run even when one
+// throws. Never copy provider output into the verdict, which may be consumed by CI without status.json.
+export async function cleanupStacks(stacks, { stopServices, cleanupTracked = null, remove, update }) {
+  const results = await Promise.all(stacks.map(async ({ shard, workdir, shardDir, tracker }) => {
+    tracker?.start('cleanup');
     let failed = false;
-    try { failed = stopServices(shard).length > 0; } catch { failed = true; }
+    try { if (stopServices(shard).length > 0) failed = true; } catch { failed = true; }
+    if (cleanupTracked) {
+      try { if ((await cleanupTracked(shard, shardDir)).length > 0) failed = true; } catch { failed = true; }
+    }
     try { await remove(shard, workdir); } catch { failed = true; }
-    update(shard.index, { cleanup: failed ? 'incomplete' : 'done' });
+    tracker?.end('cleanup', { status: failed ? 'incomplete' : 'ok' });
+    update(shard.index, {
+      cleanup: failed ? 'incomplete' : 'done',
+      ...(tracker ? { phases: tracker.snapshot() } : {}),
+    });
     return failed ? shard.index : null;
   }));
   return results.filter((index) => index !== null);
@@ -542,6 +631,7 @@ async function runShard({
   runDir,
   total,
   shard,
+  tracker,
   files,
   children,
   setupChildren,
@@ -560,20 +650,32 @@ async function runShard({
   const appUrl = `http://127.0.0.1:${shard.web}`;
   const result = { index: shard.index, report: null, exitCode: null, setupError: null, cancelled: false, cancelledBy: null };
   const setupSignal = AbortSignal.any([runSignal, setupAbort.signal]);
-  const update = (patch) => status.update(shard.index, patch);
+  const update = (patch) => status.update(shard.index, { ...patch, ...(tracker ? { phases: tracker.snapshot() } : {}) });
   const checkSetupAbort = () => {
     if (runSignal.aborted || isAborted()) throw new Error('run stopped');
     if (setupAbort.signal.aborted) throw Object.assign(new Error('setup cancelled'), { setupCancelled: true });
   };
 
-  const step = async (state, name, fn, { isSetup = true } = {}) => {
+  const step = async (state, phaseName, name, fn, { isSetup = true, combined = false } = {}) => {
     if (isSetup) checkSetupAbort();
     else if (runSignal.aborted || isAborted()) throw new Error('run stopped');
     const t0 = Date.now();
+    tracker?.start(phaseName, { startedAt: t0, combined });
     update({ state, stepStarted: t0 });
-    const value = await fn();
-    shardLine(shard.index, `${name} ${dim(seconds(Date.now() - t0))}`);
-    return value;
+    try {
+      const value = await fn();
+      tracker?.end(phaseName, { status: 'ok' });
+      update({});
+      shardLine(shard.index, `${name} ${dim(seconds(Date.now() - t0))}`);
+      return value;
+    } catch (error) {
+      const endStatus = (runSignal.aborted || isAborted()) ? 'aborted'
+        : (error?.setupCancelled || (isSetup && setupAbort.signal.aborted)) ? 'cancelled'
+        : 'failed';
+      tracker?.end(phaseName, { status: endStatus });
+      update({});
+      throw error;
+    }
   };
   const pids = {};
   const track = (child, role = 'step', { isSetup = false } = {}) => {
@@ -600,18 +702,27 @@ async function runShard({
   try {
     checkSetupAbort();
     if (setupSemaphore) {
+      tracker?.start('queue_wait');
       update({ state: 'queued' });
-      await setupSemaphore.acquire(setupSignal);
-      holdingPermit = true;
+      try {
+        await setupSemaphore.acquire(setupSignal);
+        holdingPermit = true;
+        tracker?.end('queue_wait', { status: 'ok' });
+      } catch (err) {
+        tracker?.end('queue_wait', { status: runSignal.aborted ? 'aborted' : 'cancelled' });
+        throw err;
+      }
       checkSetupAbort();
+    } else {
+      tracker?.skip('queue_wait');
     }
 
     const workdir = path.join(dir, 'stack');
     provider.prepare(shard, { config, workdir, appUrl });
-    stacks.add({ shard, workdir });
-    await step('db_starting', 'database up', () => provider.start(shard, {
+    stacks.add({ shard, workdir, shardDir: dir, tracker });
+    await step('db_starting', 'db', 'database up', () => provider.start(shard, {
       config, workdir, env: env0, isAborted: () => setupSignal.aborted, signal: setupSignal, preallocatedNetworks,
-    }));
+    }), { combined: provider.name === 'supabase' });
     const creds = await provider.credentials(shard, {
       config, workdir, env: env0, isAborted: () => setupSignal.aborted, signal: setupSignal,
     });
@@ -654,24 +765,31 @@ async function runShard({
     const env = { ...env0, ...shardEnv };
 
     if (needsInternalNetwork(config) || Object.keys(config.services ?? {}).length) {
-      await step('services_starting', 'services up', () => startShardServices(shard, {
+      await step('services_starting', 'services', 'services up', () => startShardServices(shard, {
         config, values, fill, fillEnv, env: env0, isAborted: () => setupSignal.aborted, signal: setupSignal, secrets: shardSecrets, preallocatedNetworks,
       }));
+    } else {
+      tracker?.skip('services');
     }
 
     if (config.migrate) {
-      await step('migrating', 'migrated', async () => {
+      await step('migrating', 'migrate', 'migrated', async () => {
         const code = await exited(track(startTree(preCommands.migrate, { cwd: config.root, env, logPath: log('migrate') }), 'step', { isSetup: true }));
         checkSetupAbort();
         if (code !== 0) throw new Error(`migrate command failed (exit ${code}), see ${log('migrate')}`);
       });
+    } else {
+      tracker?.skip('migrate');
     }
+
     if (config.seed) {
-      await step('seeding', 'seeded', async () => {
+      await step('seeding', 'seed', 'seeded', async () => {
         const code = await exited(track(startTree(preCommands.seed, { cwd: config.root, env, logPath: log('seed') }), 'step', { isSetup: true }));
         checkSetupAbort();
         if (code !== 0) throw new Error(`seed command failed (exit ${code}), see ${log('seed')}`);
       });
+    } else {
+      tracker?.skip('seed');
     }
 
     let buildDir = null;
@@ -683,12 +801,14 @@ async function runShard({
       const buildProblems = commandProblems({ 'app.build': filledBuild }, config.safety, shardContext);
       if (buildProblems.length) throw new Error(`unsafe build command: ${buildProblems.join('; ')}`);
       await coolDown(config.temperatureGuard.maxC, shard.index, setupSignal);
-      await step('building', 'app built', async () => {
+      await step('building', 'build', 'app built', async () => {
         const child = track(startTree(filledBuild, { cwd: config.paths.app, env: { ...env, [BUILD_DIR_ENV]: buildDir }, logPath: log('build') }), 'step', { isSetup: true });
         const code = await exited(child);
         checkSetupAbort();
         if (code !== 0) throw new Error(`app build failed (exit ${code}), see ${log('build')}`);
       });
+    } else {
+      tracker?.skip('build');
     }
 
     if (config.app.start !== null) {
@@ -698,13 +818,15 @@ async function runShard({
       await checkPortFree(shard.web, '127.0.0.1');
       checkSetupAbort();
       server = track(startApp({ command: filledStart, appDir: config.paths.app, env, buildDir, logPath: log('app') }), 'app', { isSetup: true });
-      await step('app_starting', 'app up', () => waitForApp(`${appUrl}${config.app.readyPath}`, {
+      await step('app_starting', 'app_start', 'app up', () => waitForApp(`${appUrl}${config.app.readyPath}`, {
         child: server,
         timeoutSec: config.app.readyTimeoutSec,
         signal: setupSignal,
       }));
       // App is up; remove from setupChildren so sibling failFastSetup does not abruptly kill an active server outside setup.
       setupChildren.delete(server);
+    } else {
+      tracker?.skip('app_start');
     }
 
     inSetup = false;
@@ -713,7 +835,7 @@ async function runShard({
       holdingPermit = false;
     }
 
-    const outcome = await step('testing', 'tests done', () => runShardTests(config, {
+    const outcome = await step('testing', 'test', 'tests done', () => runShardTests(config, {
       shard, total, runId, runDir, shardDir: dir, files, appUrl, env, pwSearchDirs, values: commandValues, shardContext,
       track: (child) => track(child, 'runner', { isSetup: false }), log, secrets: shardSecrets,
     }), { isSetup: false });
@@ -769,6 +891,12 @@ const safeMtime = (p) => { try { return statSync(p).mtimeMs; } catch { return 0;
 const plain = (text) => String(text).replace(/\x1b\[[0-9;]*m/g, '');
 const LIST_LIMIT = 10;
 
+function formatDiagnostic(d) {
+  if (!d || d.category === 'unknown') return '';
+  const prefix = d.possibleInfra ? `possible ${d.category}` : d.category;
+  return dim(` [${prefix}${d.signal ? `: ${d.signal}` : ''}]`);
+}
+
 function printVerdict(summary, runDir, root) {
   const { counts, failures, warnings } = summary;
   const rel = (p) => path.relative(root, p);
@@ -785,11 +913,15 @@ function printVerdict(summary, runDir, root) {
     if (items.length > LIST_LIMIT) say(dim(`  … and ${items.length - LIST_LIMIT} more (see summary.json)`));
   };
   say('');
-  list(failures, (f) => say(`${MARK.fail} ${f.key} ${dim(`(shard ${f.shard})`)}${f.error ? `\n    ${plain(f.error).split('\n')[0]}` : ''}`));
+  list(failures, (f) => say(`${MARK.fail} ${f.key} ${dim(`(shard ${f.shard})`)}${formatDiagnostic(f.diagnostic)}${f.error ? `\n    ${plain(f.error).split('\n')[0]}` : ''}`));
   // Cleanup guidance must stay visible even when the issue list is truncated.
   if (summary.cleanupFailed.length) say(yellow(`CLEANUP_INCOMPLETE on shards ${summary.cleanupFailed.join(', ')}. Inspect resources and run "npx shardstack clean" before reuse.`));
   list(problems.filter((p) => p.code !== 'CLEANUP_INCOMPLETE'), (p) => say(`${MARK.fail} ${bold(p.code)}${p.key ? ` ${p.key}` : ''}${p.shard ? dim(` (shard ${p.shard})`) : ''}${p.detail ? `: ${plain(p.detail)}` : ''}`));
-  list(warnings.filter((w) => w.code !== 'CLEANUP_INCOMPLETE'), (w) => say(`${MARK.warn} ${w.code} ${w.key ?? ''}${w.detail ? dim(`: ${w.detail}`) : ''}`));
+  list(warnings.filter((w) => w.code !== 'CLEANUP_INCOMPLETE'), (w) => {
+    const prior = w.priorFailures?.[0];
+    const priorNote = prior ? dim(` (prior attempt #${prior.attempt}${prior.diagnostic?.signal ? `: ${prior.diagnostic.signal}` : ''})`) : '';
+    say(`${MARK.warn} ${w.code} ${w.key ?? ''}${priorNote}${w.detail ? dim(`: ${w.detail}`) : ''}`);
+  });
   list(summary.skippedTests, (t) => say(dim(`  ${t.status}: ${t.key}${t.reason ? ': ' + t.reason : ''}`)));
   const line = `${counts.passed} passed, ${counts.failed} failed, ${counts.flaky} flaky, ${counts.skipped} skipped` + (counts.todo ? `, ${counts.todo} todo` : '') +
     `${counts.missing ? `, ${counts.missing} not run` : ''}${counts.unplanned ? `, ${counts.unplanned} unplanned` : ''} in ${seconds(summary.durationMs)}`;

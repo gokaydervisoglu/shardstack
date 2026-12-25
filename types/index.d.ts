@@ -131,7 +131,33 @@ export interface CommandRunnerConfig {
 
 export type RunnerConfig = PlaywrightRunnerConfig | NodeTestRunnerConfig | CommandRunnerConfig;
 
+export interface DockerTrackingConfig {
+  /**
+   * Allow teardown and `shardstack clean` to remove explicitly registered test-created Docker
+   * resources that declare `mode: 'cleanup'` and pass immutable identity/ownership verification.
+   * Observe-only resources (`mode: 'observe'`) and unregistered/foreign resources are never deleted.
+   * Default false (observe-only).
+   */
+  allowCleanup?: boolean;
+}
+
+export interface TrackedDockerResourceInput {
+  kind: 'container' | 'network' | 'volume';
+  /** Docker resource ID or name. When omitted, `name` is used. */
+  id?: string;
+  /** Human-readable resource name. */
+  name?: string;
+  /** "observe" (default, metrics only, never deleted) or "cleanup" (eligible for opt-in cleanup when dockerTracking.allowCleanup is true). */
+  mode?: 'observe' | 'cleanup';
+  /** Optional creation timestamp captured from `docker inspect` for reuse protection. */
+  createdAt?: string;
+  /** Optional Docker engine ID. */
+  engine?: string;
+}
+
 export interface ShardstackConfig {
+  /** Optional stable project display name shown in `shardstack monitor` (inert metadata; never affects locks, filtering, or cleanup). Default null (basename with parent disambiguation) */
+  name?: string | null;
   app?: {
     /** Folder of the app, relative to the repository root. Default "." */
     dir?: string;
@@ -160,6 +186,8 @@ export interface ShardstackConfig {
   network?: NetworkConfig;
   /** Optional per-shard Docker sidecar services (mocks, reverse proxies, caches). */
   services?: Record<string, SidecarServiceConfig>;
+  /** Opt-in cleanup boundary for test-created Docker resources registered via `trackDockerResource()`. Default `{ allowCleanup: false }` (observe-only). */
+  dockerTracking?: DockerTrackingConfig;
   /** Pluggable test runner configuration. Defaults to `{ type: 'playwright' }`. */
   runner?: RunnerConfig;
   playwright?: {
@@ -220,6 +248,24 @@ export interface ShardstackConfig {
 
 export declare function defineConfig(config: ShardstackConfig): ShardstackConfig;
 export declare const DEFAULTS: Readonly<Required<Omit<ShardstackConfig, 'database'>>>;
+export declare const TRACK_FILE_ENV: 'SHARDSTACK_DOCKER_TRACK_FILE';
+export declare function trackDockerResource(resource: TrackedDockerResourceInput, options?: {
+  file?: string;
+  ownerFile?: string;
+  allowCleanup?: boolean;
+  runId?: string | null;
+  shard?: number | null;
+  projectId?: string | null;
+  captureIdentity?: boolean;
+}): Record<string, unknown>;
+
+export interface PhaseTimingEntry {
+  startedAt: number | null;
+  endedAt: number | null;
+  durationMs: number | null;
+  status: 'running' | 'ok' | 'failed' | 'skipped' | 'aborted' | 'cancelled' | 'incomplete' | 'unknown';
+  combined?: boolean;
+}
 
 /** One monitor --json response or one line from monitor --jsonl. */
 export interface MonitorSnapshot {
@@ -231,6 +277,7 @@ export interface MonitorSnapshot {
   runs: Array<{
     runId: string;
     root: string;
+    projectName: string;
     pid: number;
     alive: boolean;
     startedAt: string;
@@ -257,7 +304,9 @@ export interface MonitorShard {
   state: string;
   elapsedMs: number;
   plannedMs: number;
+  testElapsedMs: number | null;
   stepMs: number | null;
+  phases: Partial<Record<'queue_wait' | 'db' | 'services' | 'migrate' | 'seed' | 'build' | 'app_start' | 'test' | 'cleanup', PhaseTimingEntry>> | null;
   pids: Partial<Record<'app' | 'runner' | 'step', number>>;
   ports: Record<string, {
     port: number;
@@ -266,6 +315,23 @@ export interface MonitorShard {
     conflict: string | null;
   }>;
   resources: Record<'hostCpuPct' | 'hostRamMiB' | 'dockerCpuPct' | 'dockerRamMiB' | 'totalCpuPct' | 'totalRamMiB', number | null>;
-  progress: { total: number | null; completed: number; passed: number; failed: number; skipped: number; todo?: number | null; flaky: number } | null;
+  progress: {
+    total: number | null;
+    completed: number;
+    passed: number;
+    failed: number;
+    skipped: number;
+    todo?: number | null;
+    flaky: number;
+    filesPlanned?: number;
+    filesCompleted?: number;
+  } | null;
+  tracking?: {
+    registered: number;
+    observed: number;
+    cleanupEligible: number;
+    matched: number | null;
+    coverage: 'complete' | 'partial' | 'unknown';
+  };
   cleanup: { state: string; remainingProcesses: number; containers: number | null; networks: number | null; volumes: number | null };
 }

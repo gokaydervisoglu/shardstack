@@ -296,7 +296,7 @@ export function ownerId() {
 /** Per-user registry of live runs on this machine, isolated by OS owner to avoid /tmp collisions. */
 export const registryDir = () => path.join(os.tmpdir(), `shardstack-runs-${ownerId()}`);
 
-export function registerRun(runId, root, runDir) {
+export function registerRun(runId, root, runDir, { projectName = null } = {}) {
   const file = path.join(registryDir(), `${runId}.json`);
   const startId = processStartTime(process.pid);
   writeJson(file, {
@@ -306,6 +306,7 @@ export function registerRun(runId, root, runDir) {
     owner: ownerId(),
     root,
     runDir,
+    ...(typeof projectName === 'string' && projectName.trim() ? { projectName: projectName.trim() } : {}),
     startedAt: new Date().toISOString(),
   }, { dirMode: 0o700 });
   return () => rmSync(file, { force: true });
@@ -347,18 +348,81 @@ export function liveRunIds() {
 }
 
 export const timingsFile = (outDir) => path.join(outDir, 'timings.json');
-export const readTimings = (outDir) => readJson(timingsFile(outDir), {});
+export const timingsMetaFile = (outDir) => path.join(outDir, 'timings-meta.json');
+
+/** Reads valid positive timing entries from `timings.json`, safely ignoring corrupt or invalid samples. */
+export function readTimings(outDir) {
+  const raw = readJson(timingsFile(outDir), null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (Number.isFinite(value) && value > 0) out[key] = Math.round(value);
+  }
+  return out;
+}
 
 /**
- * Keeps the durations of tests that still exist; new measurements replace old ones.
- * When `lock` is provided, refuses to write if lock ownership was lost (prevents late-writer clobbering).
+ * Reads `timings.json` together with measurement semantics from `timings-meta.json`.
+ * Existing history entries without metadata are preserved cleanly as `{ source: 'legacy' }`.
  */
-export function saveTimings(outDir, measured, existingKeys, { lock } = {}) {
+export function readTimingsWithMeta(outDir) {
+  const timings = readTimings(outDir);
+  const metaRaw = readJson(timingsMetaFile(outDir), null);
+  const rawEntries = (metaRaw && typeof metaRaw === 'object' && !Array.isArray(metaRaw) && metaRaw.entries && typeof metaRaw.entries === 'object')
+    ? metaRaw.entries
+    : {};
+  const meta = {};
+  for (const [key, ms] of Object.entries(timings)) {
+    const entry = rawEntries[key];
+    meta[key] = {
+      ms,
+      source: typeof entry?.source === 'string' ? entry.source : 'legacy',
+      updatedAt: typeof entry?.updatedAt === 'string' ? entry.updatedAt : null,
+    };
+  }
+  return { timings, meta };
+}
+
+/**
+ * Merges valid positive measurements into `timings.json` and records measurement semantics in
+ * `timings-meta.json`.
+ * - When `prune` is `true` (default, only for complete runs), forgets keys not in `existingKeys`.
+ * - When `prune` is `false` (partial retention across healthy shards, #26), preserves all prior
+ *   entries for absent, failed, interrupted or filtered keys.
+ * - When `lock` is provided, refuses to write if lock ownership was lost (#22).
+ */
+export function saveTimings(outDir, measured, existingKeys, { lock, prune = true, sources = {} } = {}) {
   if (lock && typeof lock.isOwned === 'function' && !lock.isOwned()) return null;
-  const keep = new Set(existingKeys);
-  const merged = Object.fromEntries(Object.entries({ ...readTimings(outDir), ...measured }).filter(([key]) => keep.has(key)).sort(([a], [b]) => (a < b ? -1 : 1)));
+  const { timings: existing, meta: existingMeta } = readTimingsWithMeta(outDir);
+  const validMeasured = {};
+  for (const [key, value] of Object.entries(measured ?? {})) {
+    if (Number.isFinite(value) && value > 0) validMeasured[key] = Math.round(value);
+  }
+  const combined = { ...existing, ...validMeasured };
+  const keep = prune && Array.isArray(existingKeys) ? new Set(existingKeys) : null;
+  const merged = Object.fromEntries(
+    Object.entries(combined)
+      .filter(([key]) => (!keep || keep.has(key)))
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
+  );
+  const nowIso = new Date().toISOString();
+  const nextMetaEntries = {};
+  for (const [key, ms] of Object.entries(merged)) {
+    if (Object.hasOwn(validMeasured, key)) {
+      nextMetaEntries[key] = {
+        ms,
+        source: typeof sources[key] === 'string' ? sources[key] : (existingMeta[key]?.source ?? 'measured'),
+        updatedAt: nowIso,
+      };
+    } else if (existingMeta[key]) {
+      nextMetaEntries[key] = existingMeta[key];
+    } else {
+      nextMetaEntries[key] = { ms, source: 'legacy', updatedAt: null };
+    }
+  }
   if (lock && typeof lock.isOwned === 'function' && !lock.isOwned()) return null;
   writeJson(timingsFile(outDir), merged);
+  writeJson(timingsMetaFile(outDir), { schemaVersion: 1, entries: nextMetaEntries });
   return merged;
 }
 

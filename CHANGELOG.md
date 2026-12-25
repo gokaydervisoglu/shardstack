@@ -2,6 +2,19 @@
 
 All notable changes to `shardstack` are documented in this file.
 
+## [0.6.0] - 2026-12-25
+
+### Added
+- **Partial timing retention across healthy shards (#26):** When a shard loses its report or fails integrity checks, the run still exits `2` while independently trustworthy passing measurements from healthy sibling shards update `timings.json` without pruning absent, failed, interrupted or filtered keys. Global aborts, source drift, duplicates and misattributed shards remain blocked; `summary.json` records `timingStats` (`accepted`, `rejected`, `pruned`, `reason`).
+- **Per-phase timing metrics & interval-union wall times (#27):** Persists per-shard and run-level phase timings (`db`, `services`, `migrate`, `seed`, `build`, `app_start`, `test`, `cleanup`) in `summary.json`, `status.json`, and sanitized GitHub Action `shard-metrics.json`. Separates CLI wall time, parallel phase wall time (`intervalUnionMs`) and summed shard work (`sumMs`), marks combined provider phases (`combined: true` for Supabase), distinguishes skipped stages (`null`) from `0 ms`, and exposes matching `testElapsedMs` scope in `shardstack monitor`.
+- **Separate file progress and observed test counts in monitor (#28):** Tracks `filesPlanned` and `filesCompleted` separately from observed `node-test` case outcomes (`total: null`) across `progress.json`, interactive TUI, `--once`, `--json` and `--jsonl` without mixing units or double-counting files.
+- **Stable project display names for nested workspaces (#29):** Added optional inert `name` config field and automatic parent-segment disambiguation for roots sharing the same basename, sanitized across all monitor views without affecting locks, `--cwd` filtering, or cleanup ownership.
+- **Explicit tracking of test-created Docker resources (#30):** Exported `trackDockerResource` and `SHARDSTACK_DOCKER_TRACK_FILE` for registering test-created containers, networks and volumes with strict observe-only (`mode: 'observe'`, default) vs opt-in cleanup (`dockerTracking.allowCleanup: true` + `mode: 'cleanup'`) boundaries, live immutable ID/timestamp and ownership verification, shared-network protection, deduplicated monitor metrics, and opt-in crash recovery in `shardstack clean`.
+- **Non-binding failure diagnostics (#31):** Classifies test and setup failures conservatively (`assertion`, `timeout`, `browser`, `network`, `db`, `resource`, `setup`, `unknown`) without hiding failures, changing exit codes, or triggering retries; retains sanitized earlier failure evidence (`priorFailures`) on flaky retries; exports only allow-listed numeric category counts in public GitHub Action metrics.
+
+### Fixed
+- **Hook-inclusive `node-test` file timings (#25):** Prefer verified per-file `test:summary` durations (capturing top-level `before`/`after` and nested hooks without double counting aggregate runner summaries), safely fall back when file summaries are absent, filter invalid timing entries, and track measurement semantics in `timings-meta.json`.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

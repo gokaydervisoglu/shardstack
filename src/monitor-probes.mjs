@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { isLocalDockerEndpoint } from './checks.mjs';
+import { readTrackedResources } from './docker-tracking.mjs';
 import { OWN_PROJECT_ID } from './plan.mjs';
 import { isWindows, platform } from './platform.mjs';
 import { run } from './proc.mjs';
@@ -101,7 +103,9 @@ export function memoryMiB(value) {
 }
 
 // Read only ownership labels and resource counters, never container environments.
-export async function dockerSample() {
+// Optionally incorporates explicitly registered test-created resources (`trackedByProject`)
+// while deduplicating against provider-labeled resources so nothing is ever double-counted.
+export async function dockerSample(trackedByProject = null) {
   if (isWindows) return null;
   const docker = (...args) => lines('docker', args, 4500);
   const host = process.env.DOCKER_HOST && !process.env.DOCKER_CONTEXT
@@ -109,36 +113,168 @@ export async function dockerSample() {
   if (!host || !isLocalDockerEndpoint(host)) return null;
   const labels = '{{.Label "dev.shardstack.project"}}\t{{.Label "dev.shardstack.owner"}}\t{{.Label "com.supabase.cli.project"}}';
   const [containers, volumes, networks] = await Promise.all([
-    docker('ps', '-a', '--format', '{{.ID}}\t' + labels + '\t{{.State}}\t{{.Ports}}'),
+    docker('ps', '-a', '--no-trunc', '--format', '{{.ID}}\t' + labels + '\t{{.State}}\t{{.Ports}}\t{{.Names}}'),
     docker('volume', 'ls', '--format', '{{.Name}}\t' + labels),
-    docker('network', 'ls', '--format', '{{.Name}}\t' + labels + '\t{{.Label "dev.shardstack.provider"}}'),
+    docker('network', 'ls', '--no-trunc', '--format', '{{.ID}}\t' + labels + '\t{{.Label "dev.shardstack.provider"}}\t{{.Name}}'),
   ]);
   if (!containers || !volumes || !networks) return null;
+  return assembleDockerSample({ containers, volumes, networks }, {
+    trackedByProject,
+    sampleStats: (ids) => docker('stats', '--no-stream', '--no-trunc', '--format', '{{json .}}', ...ids),
+  });
+}
+
+/**
+ * Pure assembly + deduplication of provider-labeled and test-tracked Docker resources.
+ * Extracted for deterministic unit testing of deduplication, observe-only tracking, and sampling failure.
+ */
+export async function assembleDockerSample(
+  { containers, volumes, networks },
+  { trackedByProject = null, owner = ownerId(), sampleStats = null } = {},
+) {
   const projects = new Map();
-  const running = new Map();
-  for (const [kind, rows] of Object.entries({ containers, volumes, networks })) {
-    for (const row of rows) {
-      const [id, project, owner, supabase, state, ports] = row.split('\t');
-      const key = owner === ownerId() ? project : supabase || (kind === 'networks' && state === 'supabase' ? id.replace(/_net$/, '') : '');
-      if (!OWN_PROJECT_ID.test(key)) continue;
-      if (!projects.has(key)) projects.set(key, { containers: 0, volumes: 0, networks: 0, stats: [], ports: new Set() });
-      const item = projects.get(key);
-      item[kind]++;
-      if (kind === 'containers' && state === 'running') {
-        running.set(id, item);
-        for (const match of ports.matchAll(/:(\d+)->/g)) item.ports.add(Number(match[1]));
-      }
+  const ensureProject = (key) => {
+    if (!projects.has(key)) {
+      projects.set(key, {
+        containers: 0,
+        volumes: 0,
+        networks: 0,
+        stats: [],
+        ports: new Set(),
+        seen: { containers: new Set(), volumes: new Set(), networks: new Set() },
+        tracking: null,
+      });
+    }
+    return projects.get(key);
+  };
+
+  const running = new Map(); // containerId -> Set<item>
+  const containerIndex = new Map(); // id or name -> { id, state, ports }
+  const volumeIndex = new Set();
+  const networkIndex = new Map(); // id or name -> { id, name }
+
+  for (const row of containers ?? []) {
+    const [id, project, rowOwner, supabase, state, ports = '', name = ''] = row.split('\t');
+    containerIndex.set(id, { id, state, ports, name });
+    if (name) containerIndex.set(name, { id, state, ports, name });
+    if (id.length >= 12) containerIndex.set(id.slice(0, 12), { id, state, ports, name });
+    const key = rowOwner === owner ? project : supabase || '';
+    if (!OWN_PROJECT_ID.test(key)) continue;
+    const item = ensureProject(key);
+    if (item.seen.containers.has(id)) continue;
+    item.seen.containers.add(id);
+    item.containers++;
+    if (state === 'running') {
+      if (!running.has(id)) running.set(id, new Set());
+      running.get(id).add(item);
+      for (const match of ports.matchAll(/:(\d+)->/g)) item.ports.add(Number(match[1]));
     }
   }
-  if (running.size) {
-    const rows = await docker('stats', '--no-stream', '--format', '{{json .}}', ...running.keys());
+
+  for (const row of volumes ?? []) {
+    const [volName, project, rowOwner, supabase] = row.split('\t');
+    volumeIndex.add(volName);
+    const key = rowOwner === owner ? project : supabase || '';
+    if (!OWN_PROJECT_ID.test(key)) continue;
+    const item = ensureProject(key);
+    if (item.seen.volumes.has(volName)) continue;
+    item.seen.volumes.add(volName);
+    item.volumes++;
+  }
+
+  for (const row of networks ?? []) {
+    const [id, project, rowOwner, supabase, provider = '', netName = ''] = row.split('\t');
+    const resolvedName = netName || id;
+    networkIndex.set(id, { id, name: resolvedName });
+    networkIndex.set(resolvedName, { id, name: resolvedName });
+    if (id.length >= 12) networkIndex.set(id.slice(0, 12), { id, name: resolvedName });
+    const key = rowOwner === owner ? project : supabase || (provider === 'supabase' ? resolvedName.replace(/_net$/, '') : '');
+    if (!OWN_PROJECT_ID.test(key)) continue;
+    const item = ensureProject(key);
+    if (item.seen.networks.has(id)) continue;
+    item.seen.networks.add(id);
+    item.networks++;
+  }
+
+  // Merge explicit test-created registrations per shard, deduplicating against provider-labeled resources.
+  if (trackedByProject) {
+    for (const [projectId, records] of trackedByProject.entries()) {
+      if (!OWN_PROJECT_ID.test(projectId) || !records?.length) continue;
+      const item = ensureProject(projectId);
+      let matched = 0;
+      let observed = 0;
+      let cleanupEligible = 0;
+      for (const rec of records) {
+        if (rec.mode === 'cleanup') cleanupEligible++;
+        else observed++;
+        if (rec.kind === 'container') {
+          const found = containerIndex.get(rec.id) ?? containerIndex.get(rec.name);
+          if (!found) continue;
+          matched++;
+          if (item.seen.containers.has(found.id)) continue; // Deduplicate against provider!
+          item.seen.containers.add(found.id);
+          item.containers++;
+          if (found.state === 'running') {
+            if (!running.has(found.id)) running.set(found.id, new Set());
+            running.get(found.id).add(item);
+            for (const match of found.ports.matchAll(/:(\d+)->/g)) item.ports.add(Number(match[1]));
+          }
+        } else if (rec.kind === 'volume') {
+          if (!volumeIndex.has(rec.name)) continue;
+          matched++;
+          if (item.seen.volumes.has(rec.name)) continue;
+          item.seen.volumes.add(rec.name);
+          item.volumes++;
+        } else if (rec.kind === 'network') {
+          const found = networkIndex.get(rec.id) ?? networkIndex.get(rec.name);
+          if (!found) continue;
+          matched++;
+          if (item.seen.networks.has(found.id)) continue;
+          item.seen.networks.add(found.id);
+          item.networks++;
+        }
+      }
+      item.tracking = {
+        registered: records.length,
+        observed,
+        cleanupEligible,
+        matched,
+        coverage: matched === records.length ? 'complete' : 'partial',
+      };
+    }
+  }
+
+  if (running.size && sampleStats) {
+    const rows = await sampleStats([...running.keys()]);
     for (const row of rows ?? []) {
-      const { ID, CPUPerc, MemUsage } = JSON.parse(row);
+      let parsed;
+      try { parsed = JSON.parse(row); } catch { continue; }
+      const { ID, CPUPerc, MemUsage } = parsed;
       const cpu = parseFloat(CPUPerc);
       const ram = memoryMiB(MemUsage);
-      if (Number.isFinite(cpu) && ram !== null) running.get(ID)?.stats.push({ cpu, ram });
+      if (!Number.isFinite(cpu) || ram === null) continue;
+      const targets = running.get(ID) ?? [...running.entries()].find(([k]) => k.startsWith(ID) || ID.startsWith(k))?.[1];
+      if (!targets) continue;
+      for (const item of targets) item.stats.push({ cpu, ram });
     }
-    for (const item of running.values()) item.expected = (item.expected ?? 0) + 1;
+    for (const targets of running.values()) {
+      for (const item of targets) item.expected = (item.expected ?? 0) + 1;
+    }
   }
   return projects;
+}
+
+/** Collects read-only test-created Docker resource registrations for all active runs' shards. */
+export function collectTrackedResources(entries) {
+  const map = new Map();
+  for (const entry of entries ?? []) {
+    if (!entry.runDir || !entry.data?.shards) continue;
+    for (const shard of entry.data.shards) {
+      if (!shard?.projectId || !Number.isInteger(shard?.index)) continue;
+      const file = path.join(entry.runDir, `shard-${shard.index}`, 'docker-resources.jsonl');
+      const recs = readTrackedResources(file);
+      if (recs.length) map.set(shard.projectId, recs);
+    }
+  }
+  return map;
 }

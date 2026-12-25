@@ -13,10 +13,12 @@ export const CONFIG_FILES = ['shardstack.config.ts', 'shardstack.config.mts', 's
 export { DEFAULT_EXCLUDES };
 
 export const DEFAULTS = Object.freeze({
+  name: null,
   app: { dir: '.', framework: 'next', build: 'next build', start: 'next start --hostname 127.0.0.1 --port {port}', readyPath: '/', readyTimeoutSec: 120 },
   supabase: { dir: 'supabase', exclude: DEFAULT_EXCLUDES, isolateNetwork: true },
   network: { internal: false, dbAlias: 'db', poolCapacity: null },
   services: {},
+  dockerTracking: { allowCleanup: false },
   runner: { type: 'playwright' },
   playwright: { config: 'playwright.config.ts', shardConfig: null },
   preflight: null,
@@ -119,6 +121,17 @@ export function validate(c, rawUser = null) {
   const { provider, database, ports, problems } = normalizeProviderConfig(c, rawUser);
   const str = (value, name) => { if (typeof value !== 'string' || !value.trim()) problems.push(`${name} must be a non-empty string`); };
   const int = (value, name, min, max) => { if (!Number.isInteger(value) || value < min || value > max) problems.push(`${name} must be an integer between ${min} and ${max}`); };
+
+  if (c.name !== null && c.name !== undefined) {
+    if (typeof c.name !== 'string' || !c.name.trim()) problems.push('name must be a non-empty string or null');
+    else if (c.name.trim().length > 120) problems.push('name must be at most 120 characters');
+  }
+  if (c.dockerTracking !== undefined) {
+    if (!isObject(c.dockerTracking)) problems.push('dockerTracking must be an object');
+    else if (c.dockerTracking.allowCleanup !== undefined && typeof c.dockerTracking.allowCleanup !== 'boolean') {
+      problems.push('dockerTracking.allowCleanup must be a boolean');
+    }
+  }
 
   str(c.app?.dir, 'app.dir');
   if (!['next', 'custom'].includes(c.app?.framework)) problems.push(`app.framework must be "next" or "custom"`);
