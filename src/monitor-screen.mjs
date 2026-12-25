@@ -74,9 +74,9 @@ export function screen(frame, { width = 80, height = 24, selected = 0, cursor, o
   }
   function state(value) {
     const label = safe(value).replaceAll('_', ' ');
-    if (['failed', 'aborted', 'setup_failed', 'interrupted', 'incomplete'].includes(value)) return red('× ' + label);
+    if (['failed', 'aborted', 'setup_failed', 'interrupted', 'incomplete', 'cancelled'].includes(value)) return red('× ' + label);
     if (['passed', 'done'].includes(value)) return green('✓ ' + label);
-    if (['stale', 'cleaning'].includes(value)) return amber('! ' + label);
+    if (['stale', 'cleaning', 'waiting'].includes(value)) return amber('! ' + label);
     if (['finished', 'planned', 'unknown'].includes(value)) return muted('○ ' + label);
     return accent('● ' + label);
   }
@@ -133,6 +133,12 @@ export function screen(frame, { width = 80, height = 24, selected = 0, cursor, o
       const failed = progress.some(p => p.failed);
       line(sides(meta, meter({ completed, total, failed }, 14) + ' tests'));
     } else line(meta);
+    if (r.scheduler?.state === 'waiting' && r.scheduler.reason) {
+      wrap('  ', [amber('⏳ ' + safe(r.scheduler.mode) + ': ' + safe(r.scheduler.reason))]);
+    } else if (r.scheduler?.allocation) {
+      const a = r.scheduler.allocation;
+      wrap('  ', [muted(`scheduler ${safe(r.scheduler.mode)}: ${a.shards} shards · ${a.cpuThreads} CPU · ${a.ramGiB} GiB · ${a.networks} nets`)]);
+    }
     for (const c of r.portConflicts) wrap('  ', [red('! #' + c.index + ' ' + safe(c.name ?? 'port') + ' ' + safe(c.port ?? '')), red(safe(c.reason))]);
     const wide = w >= 94;
     const compact = w < 75;

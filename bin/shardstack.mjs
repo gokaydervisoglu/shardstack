@@ -16,9 +16,11 @@ Commands:
   init      set up this repository
 
 Options for run:
-  --shards <n>      number of shards (default: as many as the machine carries)
-  --files <a,b>     only these spec files (name, file name or path)
-  --dry-run         list the suite and show the plan; start nothing
+  --shards <n>         number of shards (default: as many as the machine carries)
+  --files <a,b>        only these spec files (name, file name or path)
+  --scheduler <mode>   host coordination: independent, exclusive or shared
+  --wait-timeout <sec> max seconds to wait for host scheduler admission
+  --dry-run            list the suite and show the plan; start nothing
 
 Options for monitor:
   --all             all runs for this OS user (default)
@@ -50,6 +52,7 @@ async function main() {
       all: { type: 'boolean' }, run: { type: 'string' }, interval: { type: 'string' },
       once: { type: 'boolean' }, json: { type: 'boolean' }, jsonl: { type: 'boolean' }, 'no-docker': { type: 'boolean' },
       shards: { type: 'string' }, files: { type: 'string' }, provider: { type: 'string' },
+      scheduler: { type: 'string' }, 'wait-timeout': { type: 'string' },
       'dry-run': { type: 'boolean' }, yes: { type: 'boolean', short: 'y' },
       force: { type: 'boolean' }, 'no-next-wrap': { type: 'boolean' }, cwd: { type: 'string' },
       help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
@@ -70,9 +73,17 @@ async function main() {
     case 'run': {
       const shards = values.shards === undefined ? undefined : Number(values.shards);
       if (shards !== undefined && (!Number.isInteger(shards) || shards < 1 || shards > 32)) throw new ConfigError('--shards must be a whole number from 1 to 32');
+      const schedulerMode = values.scheduler;
+      if (schedulerMode !== undefined && !['independent', 'exclusive', 'shared'].includes(schedulerMode)) {
+        throw new ConfigError('--scheduler must be "independent", "exclusive" or "shared"');
+      }
+      const waitTimeoutSec = values['wait-timeout'] === undefined ? undefined : Number(values['wait-timeout']);
+      if (waitTimeoutSec !== undefined && (!Number.isInteger(waitTimeoutSec) || waitTimeoutSec < 0 || waitTimeoutSec > 24 * 3600)) {
+        throw new ConfigError('--wait-timeout must be a whole number of seconds from 0 to 86400');
+      }
       const files = values.files?.split(',').map((f) => f.trim()).filter(Boolean);
       const { runCommand } = await import('../src/commands/run.mjs');
-      return runCommand({ root, shards, files, dryRun: values['dry-run'] });
+      return runCommand({ root, shards, files, dryRun: values['dry-run'], schedulerMode, waitTimeoutSec });
     }
     case 'monitor': return (await import('../src/commands/monitor.mjs')).monitorCommand({ ...values, root: values.cwd ? root : undefined });
     case 'doctor': return (await import('../src/commands/doctor.mjs')).doctorCommand({ root });

@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from './env.mjs';
 import { OWN_PROJECT_ID } from './plan.mjs';
-import { checkPortFree } from './platform.mjs';
+import { abortableSleep, checkPortFree } from './platform.mjs';
 import { run } from './proc.mjs';
 import { MANAGED_LABEL, OWNER_LABEL, PROJECT_LABEL, ROOT_LABEL } from './providers/mysql.mjs';
 import { ownerId } from './state.mjs';
@@ -139,6 +139,11 @@ export function validateNetworkAndServices(c, rawUser, problems) {
       if (net.dbAlias !== undefined) {
         if (typeof net.dbAlias !== 'string' || !ALIAS_RE.test(net.dbAlias) || isForbiddenDbAlias(net.dbAlias, c.safety?.allowHosts)) {
           problems.push('network.dbAlias must be a non-loopback DNS alias (IP literals and localhost are forbidden)');
+        }
+      }
+      if (net.poolCapacity !== undefined && net.poolCapacity !== null) {
+        if (!Number.isInteger(net.poolCapacity) || net.poolCapacity < 1 || net.poolCapacity > 4096) {
+          problems.push('network.poolCapacity must be an integer between 1 and 4096 (or null)');
         }
       }
     }
@@ -378,36 +383,41 @@ export function verifySidecarBinding(inspectObj, spec, shard, { owner = ownerId(
   }
 }
 
-async function waitForSidecarReady(spec, ready, { env, isAborted, secrets = [] }) {
+async function waitForSidecarReady(spec, ready, { env, isAborted, signal = null, secrets = [] }) {
   if (!ready) return;
   const timeoutSec = ready.timeoutSec ?? 30;
   const deadline = Date.now() + timeoutSec * 1000;
   let last = 'not ready';
 
   while (Date.now() < deadline) {
-    if (isAborted?.()) throw new Error('run stopped');
-    const state = await run('docker', ['inspect', '--format', '{{.State.Running}} {{.State.ExitCode}}', spec.containerName], { env, timeoutMs: 10000 });
+    if (signal?.aborted || isAborted?.()) throw new Error('run stopped');
+    const state = await run('docker', ['inspect', '--format', '{{.State.Running}} {{.State.ExitCode}}', spec.containerName], { env, timeoutMs: 10000, signal });
+    if (state.aborted || signal?.aborted || isAborted?.()) throw new Error('run stopped');
     const [running, exitCode] = (state.out || '').trim().split(/\s+/);
     if (running !== 'true') {
       const logs = await run('docker', ['logs', '--tail', '25', spec.containerName], { env, timeoutMs: 10000 });
       throw new Error(`sidecar ${spec.containerName} exited (code ${exitCode}) before ready:\n${redactSecrets(tail(logs.err || logs.out, 15), secrets)}`);
     }
     if (ready.exec) {
-      const probe = await run('docker', ['exec', spec.containerName, ...ready.exec], { env, timeoutMs: 10000 });
+      const probe = await run('docker', ['exec', spec.containerName, ...ready.exec], { env, timeoutMs: 10000, signal });
+      if (probe.aborted || signal?.aborted || isAborted?.()) throw new Error('run stopped');
       if (probe.code === 0) return;
       last = redactSecrets(tail(probe.err || probe.out, 2), secrets) || `exec exit ${probe.code}`;
     } else if (ready.path && spec.hostPort) {
       try {
-        const res = await fetch(`http://127.0.0.1:${spec.hostPort}${ready.path}`, { redirect: 'manual', signal: AbortSignal.timeout(3000) });
+        const fetchSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000);
+        const res = await fetch(`http://127.0.0.1:${spec.hostPort}${ready.path}`, { redirect: 'manual', signal: fetchSignal });
+        if (signal?.aborted || isAborted?.()) throw new Error('run stopped');
         if (res.status < 500) return;
         last = `HTTP ${res.status}`;
       } catch (error) {
+        if (signal?.aborted || isAborted?.()) throw new Error('run stopped');
         last = error.cause?.code ?? error.message;
       }
     } else {
       return;
     }
-    await new Promise((r) => setTimeout(r, 300));
+    if (!(await abortableSleep(300, signal))) throw new Error('run stopped');
   }
   const logs = await run('docker', ['logs', '--tail', '25', spec.containerName], { env, timeoutMs: 10000 });
   throw new Error(`sidecar ${spec.containerName} did not become ready within ${timeoutSec}s (${last}):\n${redactSecrets(tail(logs.err || logs.out, 15), secrets)}`);
@@ -429,11 +439,12 @@ function writeTempEnvFile(envValues) {
 }
 
 /** Creates the optional `--internal` shard network, attaches the shard DB container, and starts all configured sidecars. */
-export async function startShardServices(shard, { config, values, fill, fillEnv, env, isAborted, secrets = [] }) {
+export async function startShardServices(shard, { config, values, fill, fillEnv, env, isAborted, signal = null, secrets = [], preallocatedNetworks = null }) {
   const internalNeeded = needsInternalNetwork(config);
   const serviceEntries = Object.entries(config.services ?? {});
   if (!internalNeeded && !serviceEntries.length) return;
 
+  const checkAbort = () => { if (signal?.aborted || isAborted?.()) throw new Error('run stopped'); };
   const owner = ownerId();
   const internalNet = internalNeeded ? internalNetworkOf(shard) : null;
   const bridgeNet = values['db.network'] || null;
@@ -442,19 +453,24 @@ export async function startShardServices(shard, { config, values, fill, fillEnv,
   let internalNetworkInspect = null;
 
   try {
+    checkAbort();
     if (internalNet) {
-      const created = await run('docker', [
-        'network', 'create', '--driver', 'bridge', '--internal',
-        '--label', `${MANAGED_LABEL}=true`,
-        '--label', `${OWNER_LABEL}=${owner}`,
-        '--label', `${PROJECT_LABEL}=${shard.projectId}`,
-        '--label', `${INTERNAL_NET_LABEL}=true`,
-        '--label', `${ROOT_LABEL}=${config.root}`,
-        internalNet,
-      ], { env, timeoutMs: 20000 });
-      if (created.code !== 0) throw new Error(`docker network create (${internalNet}) failed: ${tail(created.err || created.out, 5)}`);
+      if (!preallocatedNetworks?.has(internalNet)) {
+        const created = await run('docker', [
+          'network', 'create', '--driver', 'bridge', '--internal',
+          '--label', `${MANAGED_LABEL}=true`,
+          '--label', `${OWNER_LABEL}=${owner}`,
+          '--label', `${PROJECT_LABEL}=${shard.projectId}`,
+          '--label', `${INTERNAL_NET_LABEL}=true`,
+          '--label', `${ROOT_LABEL}=${config.root}`,
+          internalNet,
+        ], { env, timeoutMs: 20000, signal });
+        if (created.aborted) throw new Error('run stopped');
+        if (created.code !== 0) throw new Error(`docker network create (${internalNet}) failed: ${tail(created.err || created.out, 5)}`);
+      }
 
-      const netCheck = await run('docker', ['network', 'inspect', internalNet], { env, timeoutMs: 10000 });
+      const netCheck = await run('docker', ['network', 'inspect', internalNet], { env, timeoutMs: 10000, signal });
+      if (netCheck.aborted) throw new Error('run stopped');
       if (netCheck.code !== 0) throw new Error(`docker network inspect (${internalNet}) failed`);
       internalNetworkInspect = JSON.parse(netCheck.out)[0];
       if (internalNetworkInspect?.Internal !== true) {
@@ -462,15 +478,17 @@ export async function startShardServices(shard, { config, values, fill, fillEnv,
       }
 
       if (dbContainer) {
-        const connected = await run('docker', ['network', 'connect', '--alias', dbAlias, internalNet, dbContainer], { env, timeoutMs: 20000 });
+        const connected = await run('docker', ['network', 'connect', '--alias', dbAlias, internalNet, dbContainer], { env, timeoutMs: 20000, signal });
+        if (connected.aborted) throw new Error('run stopped');
         if (connected.code !== 0) throw new Error(`docker network connect (${dbContainer} -> ${internalNet}) failed: ${tail(connected.err || connected.out, 5)}`);
       }
     }
 
     for (const [name, svc] of serviceEntries) {
-      if (isAborted?.()) throw new Error('run stopped');
+      checkAbort();
       const hostPort = shard.services?.[name] ?? null;
       if (hostPort) await checkPortFree(hostPort, '127.0.0.1');
+      checkAbort();
 
       const filledService = {
         ...svc,
@@ -489,30 +507,35 @@ export async function startShardServices(shard, { config, values, fill, fillEnv,
           owner,
         });
 
-        const created = await run('docker', spec.args, { env, timeoutMs: 5 * 60000 });
+        const created = await run('docker', spec.args, { env, timeoutMs: 5 * 60000, signal });
+        if (created.aborted) throw new Error('run stopped');
         if (created.code !== 0) throw new Error(`docker create sidecar "${name}" (${svc.image}) failed: ${redactSecrets(tail(created.err || created.out, 10), secrets)}`);
       } finally {
         if (envFile) rmSync(envFile, { force: true });
       }
 
       if (spec.connectArgs) {
-        const connected = await run('docker', spec.connectArgs, { env, timeoutMs: 20000 });
+        const connected = await run('docker', spec.connectArgs, { env, timeoutMs: 20000, signal });
+        if (connected.aborted) throw new Error('run stopped');
         if (connected.code !== 0) throw new Error(`docker network connect sidecar "${name}" failed: ${tail(connected.err || connected.out, 5)}`);
       }
 
       // Verify effective security settings and network attachments BEFORE starting the container.
-      const preInspect = await run('docker', ['inspect', spec.containerName], { env, timeoutMs: 10000 });
+      const preInspect = await run('docker', ['inspect', spec.containerName], { env, timeoutMs: 10000, signal });
+      if (preInspect.aborted) throw new Error('run stopped');
       if (preInspect.code !== 0) throw new Error(`docker inspect sidecar "${name}" failed: ${tail(preInspect.err || preInspect.out, 5)}`);
       verifySidecarBinding(JSON.parse(preInspect.out)[0], spec, shard, { owner, requireRunning: false, internalNetworkInspect });
 
-      const started = await run('docker', ['start', spec.containerName], { env, timeoutMs: 30000 });
+      const started = await run('docker', ['start', spec.containerName], { env, timeoutMs: 30000, signal });
+      if (started.aborted) throw new Error('run stopped');
       if (started.code !== 0) throw new Error(`docker start sidecar "${name}" failed: ${redactSecrets(tail(started.err || started.out, 10), secrets)}`);
 
-      const postInspect = await run('docker', ['inspect', spec.containerName], { env, timeoutMs: 10000 });
+      const postInspect = await run('docker', ['inspect', spec.containerName], { env, timeoutMs: 10000, signal });
+      if (postInspect.aborted) throw new Error('run stopped');
       if (postInspect.code !== 0) throw new Error(`docker inspect sidecar "${name}" failed: ${tail(postInspect.err || postInspect.out, 5)}`);
       verifySidecarBinding(JSON.parse(postInspect.out)[0], spec, shard, { owner, requireRunning: true, internalNetworkInspect });
 
-      await waitForSidecarReady(spec, svc.ready ?? null, { env, isAborted, secrets });
+      await waitForSidecarReady(spec, svc.ready ?? null, { env, isAborted, signal, secrets });
     }
   } catch (error) {
     stopShardServices(shard, owner);

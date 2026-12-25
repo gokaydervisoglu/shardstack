@@ -15,18 +15,21 @@ export { DEFAULT_EXCLUDES };
 export const DEFAULTS = Object.freeze({
   app: { dir: '.', framework: 'next', build: 'next build', start: 'next start --hostname 127.0.0.1 --port {port}', readyPath: '/', readyTimeoutSec: 120 },
   supabase: { dir: 'supabase', exclude: DEFAULT_EXCLUDES, isolateNetwork: true },
-  network: { internal: false, dbAlias: 'db' },
+  network: { internal: false, dbAlias: 'db', poolCapacity: null },
   services: {},
   runner: { type: 'playwright' },
   playwright: { config: 'playwright.config.ts', shardConfig: null },
+  preflight: null,
   migrate: null,
   seed: null,
-  ports: { app: 3100, supabase: 24000, step: 10, services: 38000 },
-  shards: { max: 8, perShard: { ramGiB: 1.5, cpuThreads: 2.5, diskGiB: 0.6 }, reserve: { ramGiB: 4, diskGiB: 3 } },
+  ports: { app: 3100, supabase: 24000, step: 10, services: 38000, autoReplan: false },
+  shards: { max: 8, setupConcurrency: null, perShard: { ramGiB: 1.5, cpuThreads: 2.5, diskGiB: 0.6 }, reserve: { ramGiB: 4, diskGiB: 3, networks: 2 } },
+  scheduler: { mode: 'independent', waitTimeoutSec: 600, pollIntervalMs: 500, scope: null },
   env: {},
   safety: { allowHosts: ['127.0.0.1', 'localhost', '::1'], passEnv: [], forbidEnv: [] },
   skips: 'reason',
   strictCleanup: true,
+  failFastSetup: true,
   temperatureGuard: { maxC: 100 },
   timeoutMin: 60,
   outDir: '.shardstack',
@@ -148,6 +151,17 @@ export function validate(c, rawUser = null) {
     str(c.playwright?.config, 'playwright.config');
     if (c.playwright?.shardConfig !== null && typeof c.playwright?.shardConfig !== 'string') problems.push('playwright.shardConfig must be a path or null');
   }
+  if (c.preflight !== null && c.preflight !== undefined) {
+    if (typeof c.preflight === 'string') {
+      if (!c.preflight.trim()) problems.push('preflight must be a non-empty command string, an array of command strings, or null');
+    } else if (Array.isArray(c.preflight)) {
+      if (!c.preflight.length || c.preflight.some((cmd) => typeof cmd !== 'string' || !cmd.trim())) {
+        problems.push('preflight array must contain non-empty command strings');
+      }
+    } else {
+      problems.push('preflight must be a non-empty command string, an array of command strings, or null');
+    }
+  }
   if (c.migrate !== null && (typeof c.migrate !== 'string' || !c.migrate.trim())) problems.push('migrate must be a non-empty command string or null');
   if (c.seed !== null && (typeof c.seed !== 'string' || !c.seed.trim())) problems.push('seed must be a non-empty command string or null');
 
@@ -159,10 +173,31 @@ export function validate(c, rawUser = null) {
   if (publishedServiceNames(c.services).length || rawUser?.ports?.services !== undefined) {
     int(ports?.services, 'ports.services', 1024, 64000);
   }
+  if (typeof ports?.autoReplan !== 'boolean') problems.push('ports.autoReplan must be a boolean');
   int(c.shards?.max, 'shards.max', 1, 32);
+  if (c.shards?.setupConcurrency !== null && c.shards?.setupConcurrency !== undefined) {
+    int(c.shards.setupConcurrency, 'shards.setupConcurrency', 1, 32);
+  }
+  if (c.shards?.reserve?.networks !== undefined) {
+    int(c.shards.reserve.networks, 'shards.reserve.networks', 0, 64);
+  }
+
+  if (!isObject(c.scheduler)) {
+    problems.push('scheduler must be an object');
+  } else {
+    if (!['independent', 'exclusive', 'shared'].includes(c.scheduler.mode)) {
+      problems.push('scheduler.mode must be "independent", "exclusive" or "shared"');
+    }
+    int(c.scheduler.waitTimeoutSec, 'scheduler.waitTimeoutSec', 0, 24 * 3600);
+    int(c.scheduler.pollIntervalMs, 'scheduler.pollIntervalMs', 25, 10000);
+    if (c.scheduler.scope !== null && (typeof c.scheduler.scope !== 'string' || !/^[a-zA-Z0-9_.-]{1,64}$/.test(c.scheduler.scope))) {
+      problems.push('scheduler.scope must be null or 1..64 safe identifier characters ([a-zA-Z0-9_.-])');
+    }
+  }
 
   if (!isObject(c.env) || Object.values(c.env).some((v) => typeof v !== 'string')) problems.push('env must map variable names to strings');
   if (typeof c.strictCleanup !== 'boolean') problems.push('strictCleanup must be a boolean');
+  if (typeof c.failFastSetup !== 'boolean') problems.push('failFastSetup must be a boolean');
   if (!['reason', 'file'].includes(c.skips)) problems.push('skips must be "reason" or "file"');
   for (const key of ['allowHosts', 'passEnv', 'forbidEnv']) if (!Array.isArray(c.safety?.[key])) problems.push(`safety.${key} must be an array`);
   if (!Number.isFinite(c.temperatureGuard?.maxC) || (c.temperatureGuard.maxC !== 0 && (c.temperatureGuard.maxC < 60 || c.temperatureGuard.maxC > 110))) {
@@ -246,6 +281,11 @@ export function resolveConfig(root, user, file = null) {
   const pwConfigRel = typeof config.playwright?.config === 'string' ? config.playwright.config : 'playwright.config.ts';
   const playwrightConfig = path.resolve(root, pwConfigRel);
   const providerPaths = provider.resolvePaths(root, database);
+  const portPinned = {
+    app: rawUser?.ports?.app !== undefined,
+    database: rawUser?.ports?.database !== undefined || rawUser?.ports?.supabase !== undefined,
+    services: rawUser?.ports?.services !== undefined,
+  };
 
   return {
     ...config,
@@ -253,6 +293,7 @@ export function resolveConfig(root, user, file = null) {
     runner,
     supabase: provider.name === 'supabase' ? { dir: database.dir, exclude: database.exclude, isolateNetwork: database.isolateNetwork } : config.supabase,
     ports,
+    portPinned,
     shards,
     file,
     root,

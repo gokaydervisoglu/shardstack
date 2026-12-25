@@ -1,6 +1,6 @@
 // `shardstack doctor`: every check a run makes, plus the machine's capacity and leftovers of earlier
 // runs, with what to do about each problem.
-import { checkDocker, checkEnv, checkFiles, checkNode, checkPlatform, checkProviderTools, checkResources, failed } from '../checks.mjs';
+import { checkDocker, checkEnv, checkFiles, checkNode, checkPlatform, checkPorts, checkProviderTools, checkResources, failed } from '../checks.mjs';
 import { loadConfig } from '../config.mjs';
 import { baseEnv, dryPlaceholders, fillEnv, hardcodedAddresses } from '../env.mjs';
 import { findAllStale, getProvider } from '../providers/index.mjs';
@@ -24,9 +24,13 @@ export async function doctorCommand({ root }) {
   const provider = getProvider(config.database.provider);
   const pwDir = path.dirname(config.paths.playwrightConfig);
   const env = baseEnv(process.env, { root, appDir: config.paths.app, passEnv: config.safety.passEnv, extraBinDirs: [pwDir] });
-  checks.push(await checkDocker(env), ...(await checkProviderTools(config, env, root)), ...checkFiles(config), checkEnv(config));
+  const dockerCheck = await checkDocker(env);
+  const dockerOk = dockerCheck.level === 'pass';
+  checks.push(dockerCheck, ...(await checkProviderTools(config, env, root)), ...checkFiles(config), checkEnv(config));
   if (!failed(checks).length) checks.push(...await suiteChecks(config, provider, env));
-  checks.push(...(await checkResources(config, root)).checks);
+  const resources = await checkResources(config, root, { env, docker: dockerOk });
+  checks.push(...resources.checks);
+  checks.push(...await checkPorts(config, provider, resources.count));
   const stale = findAllStale(liveRunIds());
   const leftovers = stale.containers.length + stale.networks.length + stale.volumes.length;
   if (stale.errors?.length) {

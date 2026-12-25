@@ -154,18 +154,21 @@ export const supabaseProvider = {
     createWorkdir(shard, { supabaseDir: config.paths.supabase, workdir, appUrl });
   },
 
-  async start(shard, { config, workdir, env }) {
+  async start(shard, { config, workdir, env, signal = null, isAborted = null, preallocatedNetworks = null }) {
     await startStack(shard, {
       root: config.root,
       workdir,
       exclude: config.database.exclude,
       isolateNetwork: config.database.isolateNetwork,
       env,
+      signal,
+      isAborted,
+      preallocatedNetworks,
     });
   },
 
-  async credentials(shard, { workdir, env }) {
-    return stackCredentials(shard, { workdir, env });
+  async credentials(shard, { workdir, env, signal = null, isAborted = null }) {
+    return stackCredentials(shard, { workdir, env, signal, isAborted });
   },
 
   async remove(shard, { workdir, env }) {

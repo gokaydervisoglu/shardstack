@@ -4,8 +4,9 @@
 // directory is next-env.d.ts; it is put back after the run.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { listeners as probeListeners, processes as probeProcesses, tree as processTree } from './monitor-probes.mjs';
 import { BUILD_DIR_ENV } from './next.mjs';
-import { exited, startTree, stopTree } from './platform.mjs';
+import { abortableSleep, exited, startTree, stopTree } from './platform.mjs';
 
 const UP = '../../../'; // <app>/.shardstack-build/<run>/shard-<k> is three levels below <app>
 const NOT_SOURCE = new Set(['node_modules', '.next', '.shardstack-build', '.shardstack', 'next-env.d.ts', 'tsconfig.tsbuildinfo', 'out', 'coverage',
@@ -66,20 +67,76 @@ export const startApp = ({ command, appDir, env, buildDir, logPath }) =>
 export const stopApp = (child) => stopTree(child);
 
 /**
- * Waits until the app answers on `url` with anything below 500, the server exits, or `timeoutSec` passes.
+ * Checks whether a listener currently bound to `port` belongs to `child`'s process tree.
+ * Returns `{ status: 'owned' | 'foreign' | 'free' | 'unknown', pid: number | null }`.
+ */
+async function checkListenerOwnership(port, child, { listenerProbe = probeListeners, processProbe = probeProcesses } = {}) {
+  if (!Number.isInteger(port) || !child?.pid) return { status: 'unknown', pid: null };
+  const [portMap, rows] = await Promise.all([
+    listenerProbe().catch(() => null),
+    processProbe().catch(() => null),
+  ]);
+  if (!portMap) return { status: 'unknown', pid: null };
+  if (!portMap.has(port)) return { status: 'free', pid: null };
+  const binding = portMap.get(port);
+  const listenerPid = binding?.pid ?? null;
+  if (!listenerPid) return { status: 'unknown', pid: null };
+  if (listenerPid === child.pid) return { status: 'owned', pid: listenerPid };
+  if (!rows) return { status: 'unknown', pid: listenerPid };
+  const members = processTree(rows, [child.pid]);
+  if (members.some((m) => m.pid === listenerPid)) return { status: 'owned', pid: listenerPid };
+  return { status: 'foreign', pid: listenerPid };
+}
+
+/**
+ * Waits until the app answers on `url` with anything below 500, the server exits, `signal` aborts,
+ * or `timeoutSec` passes. Verifies listener ownership so an unrelated server winning a post-preflight
+ * bind race can never satisfy readiness.
  * @returns {Promise<void>}
  */
-export async function waitForApp(url, { child, timeoutSec }) {
+export async function waitForApp(url, { child, timeoutSec, signal = null, verifyOwner = true, listenerProbe, processProbe } = {}) {
   const deadline = Date.now() + timeoutSec * 1000;
   let last = 'no answer';
+  let port = null;
+  try {
+    const parsed = new URL(url);
+    port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+  } catch { /* ignore invalid url */ }
+
   while (Date.now() < deadline) {
-    if (child && (child.exitCode !== null || child.signalCode !== null)) throw new Error(`app server exited (code ${child.exitCode ?? child.signalCode}) before it answered on ${url}`);
+    if (signal?.aborted) throw new Error('run stopped');
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      throw new Error(`app server exited (code ${child.exitCode ?? child.signalCode}) before it answered on ${url}`);
+    }
+    if (verifyOwner && child?.pid && port) {
+      const ownership = await checkListenerOwnership(port, child, { listenerProbe, processProbe });
+      if (ownership.status === 'foreign') {
+        throw new Error(`port ${port} is held by an unrelated process (pid ${ownership.pid}), not the shard app server`);
+      }
+    }
     try {
-      const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(5000) });
-      if (res.status < 500) return;
+      const fetchSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000);
+      const res = await fetch(url, { redirect: 'manual', signal: fetchSignal });
+      if (signal?.aborted) throw new Error('run stopped');
+      if (child && (child.exitCode !== null || child.signalCode !== null)) {
+        throw new Error(`app server exited (code ${child.exitCode ?? child.signalCode}) while checking readiness on ${url}`);
+      }
+      if (res.status < 500) {
+        if (verifyOwner && child?.pid && port) {
+          const ownership = await checkListenerOwnership(port, child, { listenerProbe, processProbe });
+          if (ownership.status === 'foreign') {
+            throw new Error(`port ${port} is held by an unrelated process (pid ${ownership.pid}), not the shard app server`);
+          }
+        }
+        return;
+      }
       last = `HTTP ${res.status}`;
-    } catch (error) { last = error.cause?.code ?? error.message; }
-    await new Promise((r) => setTimeout(r, 500));
+    } catch (error) {
+      if (signal?.aborted) throw new Error('run stopped');
+      if (/held by an unrelated process|app server exited/.test(error.message)) throw error;
+      last = error.cause?.code ?? error.message;
+    }
+    if (!(await abortableSleep(500, signal))) throw new Error('run stopped');
   }
   throw new Error(`app did not answer on ${url} within ${timeoutSec}s (last: ${last})`);
 }

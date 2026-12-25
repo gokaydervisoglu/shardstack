@@ -12,6 +12,22 @@ export const isWindows = platform === 'win32';
 
 const GiB = 2 ** 30;
 
+/** Resolves `true` after `ms`, or `false` immediately if `signal` aborts. */
+export function abortableSleep(ms, signal = null) {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Memory that can be given to new processes without swapping, in GiB. Linux reports MemAvailable,
  * which counts reclaimable cache; elsewhere os.freemem() is the best portable figure (it is lower,
@@ -139,6 +155,7 @@ export async function stopTree(child, { graceMs = 10000, gentle = false } = {}) 
   const signal = (name) => { try { process.kill(-child.pid, name); } catch { /* already gone */ } };
   signal(gentle ? 'SIGINT' : 'SIGTERM');
   const force = setTimeout(() => signal('SIGKILL'), graceMs);
+  force.unref?.();
   await done;
   clearTimeout(force);
 }
@@ -157,6 +174,97 @@ export function linkOrCopy(target, link) {
 export function isAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+}
+
+/**
+ * Opaque start-time identity for `pid` so stale locks and reservations can detect PID reuse.
+ * Returns null where the OS does not expose start time cleanly.
+ */
+export function processStartTime(pid, probe = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (probe.stat !== undefined) {
+    if (!probe.stat) return null;
+    const end = probe.stat.lastIndexOf(')');
+    if (end === -1) return null;
+    const fields = probe.stat.slice(end + 2).trim().split(/\s+/);
+    return fields[19] && /^\d+$/.test(fields[19]) ? `linux:${fields[19]}` : null;
+  }
+  if (platform === 'linux') {
+    const raw = readIfExists(`/proc/${pid}/stat`);
+    if (!raw) return null;
+    const end = raw.lastIndexOf(')');
+    if (end === -1) return null;
+    const fields = raw.slice(end + 2).trim().split(/\s+/);
+    return fields[19] && /^\d+$/.test(fields[19]) ? `linux:${fields[19]}` : null;
+  }
+  if (platform === 'darwin') {
+    const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const text = r.status === 0 ? r.stdout.trim() : '';
+    return text ? `darwin:${text}` : null;
+  }
+  return null;
+}
+
+/**
+ * Checks whether `pid` is still alive AND (when `expectedStart` is recorded and readable on this OS)
+ * still refers to the same process instance rather than a recycled PID.
+ */
+export function isProcessAlive(pid, expectedStart = null, probe = {}) {
+  const alive = probe.isAlive ? probe.isAlive(pid) : isAlive(pid);
+  if (!alive) return false;
+  if (expectedStart) {
+    const current = probe.processStartTime ? probe.processStartTime(pid) : processStartTime(pid);
+    if (current && current !== expectedStart) return false;
+  }
+  return true;
+}
+
+/**
+ * Reads the host's dynamic/ephemeral outbound port range `[lo, hi]`, or `null` when unavailable.
+ * Never assumes a universal OS default threshold.
+ */
+export function ephemeralPortRange(probe = {}) {
+  const p = probe.platform ?? platform;
+  if (p === 'linux') {
+    const raw = probe.linuxRange !== undefined ? probe.linuxRange : readIfExists('/proc/sys/net/ipv4/ip_local_port_range');
+    if (!raw) return null;
+    const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(raw);
+    if (!m) return null;
+    const lo = Number(m[1]);
+    const hi = Number(m[2]);
+    return Number.isInteger(lo) && Number.isInteger(hi) && lo >= 1 && hi <= 65535 && lo <= hi ? [lo, hi] : null;
+  }
+  if (p === 'darwin') {
+    const readSysctl = (key) => {
+      const r = spawnSync('sysctl', ['-n', key], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] });
+      return r.status === 0 ? r.stdout.trim() : null;
+    };
+    const first = probe.darwinFirst !== undefined ? probe.darwinFirst : readSysctl('net.inet.ip.portrange.first');
+    const last = probe.darwinLast !== undefined ? probe.darwinLast : readSysctl('net.inet.ip.portrange.last');
+    const lo = Number(first);
+    const hi = Number(last);
+    return Number.isInteger(lo) && Number.isInteger(hi) && lo >= 1 && hi <= 65535 && lo <= hi ? [lo, hi] : null;
+  }
+  return null;
+}
+
+/** Reads Linux `ip_local_reserved_ports` ranges (`Array<[number, number]>`), or `[]` when unavailable. */
+export function reservedPortRanges(probe = {}) {
+  const p = probe.platform ?? platform;
+  if (p !== 'linux') return [];
+  const raw = probe.linuxReserved !== undefined ? probe.linuxReserved : readIfExists('/proc/sys/net/ipv4/ip_local_reserved_ports');
+  if (!raw || !raw.trim()) return [];
+  const ranges = [];
+  for (const part of raw.trim().split(',')) {
+    const item = part.trim();
+    if (!item) continue;
+    const m = /^(\d+)(?:-(\d+))?$/.exec(item);
+    if (!m) continue;
+    const lo = Number(m[1]);
+    const hi = m[2] ? Number(m[2]) : lo;
+    if (lo >= 1 && hi <= 65535 && lo <= hi) ranges.push([lo, hi]);
+  }
+  return ranges;
 }
 
 /**
@@ -181,17 +289,21 @@ export function checkPortFree(port, host = '127.0.0.1') {
  * Connects over TCP to `127.0.0.1:<port>` and verifies that a MySQL/MariaDB server greeting packet
  * arrives from the host's own loopback network namespace (proves Docker daemon locality).
  */
-export function verifyMysqlHostEndpoint(port, host = '127.0.0.1', timeoutMs = 5000) {
+export function verifyMysqlHostEndpoint(port, host = '127.0.0.1', timeoutMs = 5000, signal = null) {
+  if (signal?.aborted) return Promise.reject(new Error('run stopped'));
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host, port });
     let settled = false;
+    const onAbort = () => finish(new Error('run stopped'));
     const finish = (err) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       socket.destroy();
       if (err) reject(err);
       else resolve();
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
     socket.setTimeout(timeoutMs, () => finish(new Error(`no MySQL/MariaDB greeting on ${host}:${port} within ${timeoutMs}ms`)));
     socket.once('error', (err) => finish(new Error(`cannot reach database on ${host}:${port}: ${err.message}`)));
     socket.once('data', (chunk) => {

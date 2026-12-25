@@ -2,6 +2,18 @@
 
 All notable changes to `shardstack` are documented in this file.
 
+## [0.5.0] - 2026-12-25
+
+### Added
+- **Active port preflight, range-overlap warnings & automatic replanning (#19):** Shared effective port planning across `doctor`, `run`, and the host scheduler. Probes active app, database, Supabase (accounting for excluded/disabled services), and published sidecar ports before DB or build startup; skips app checks in DB-only mode (`app.start: null`); warns when planned ports overlap host-probed ephemeral/reserved ranges; honors pinned `ports.*` while optionally replanning unpinned defaults (`ports.autoReplan: true` or `scheduler.mode: 'shared'`); verifies listener process-tree ownership in `waitForApp` so a post-preflight bind race with an unrelated server cannot pass readiness.
+- **Docker network demand, capacity confidence & pre-allocation rollback (#20):** Models per-provider network demand (isolated MySQL/MariaDB, isolation off, Supabase CLI networks, and `network.internal`), reports demand, known constraints (`shards.reserve.networks`, existing bridges, active reservations) and unknown pool capacity separately in `doctor` without creating networks, explains automatic plan reductions, prevents silent changes to explicit `--shards` when known capacity (`network.poolCapacity` / Docker address pools) is insufficient, and pre-allocates owned networks before DB startup with rollback of only this run's networks on pool exhaustion.
+- **Host-level concurrent project scheduler (#21):** Opt-in `scheduler: { mode: 'independent' | 'exclusive' | 'shared', waitTimeoutSec, pollIntervalMs, scope }` and `--scheduler` / `--wait-timeout` CLI flags for FIFO bounded waiting, exclusive host access, or atomic shared admission across CPU, RAM, Docker networks and ports. Scoped by OS user, temporary directory and Docker engine/context, with automatic crash recovery and read-only waiting/allocation visibility in `shardstack monitor`.
+- **Once-per-run shared preflight & setup fail-fast (#23):** Added optional `preflight` command(s) executed once before starting any shard database or build (exit 2 with sanitized `PREFLIGHT_FAILED` diagnostics), `failFastSetup` (default `true`: stops queued/in-flight sibling shard setups after the first fatal setup error, retains the root cause, and distinguishes `SHARD_SETUP_CANCELLED` siblings while ordinary test assertion failures continue), and optional `shards.setupConcurrency` (default `null`).
+
+### Fixed
+- **Race-safe locking & final result publication (#22):** Replaced non-atomic stale lock unlink/takeover with atomic directory locking (`lock.d` + `lock.json` compatibility) verified via exclusive `reap-<token>` markers and PID start-time reuse detection (`cleanStaleLock` uses the same protocol). Added separate canonical `app.dir` mutation locking (protecting shared app directories across distinct `outDir`s without blocking distinct worktrees), held the output lock until after `timings.json`, `summary.json`, `last-run.json`, and run pruning complete, and guarded `saveTimings` / `publishLastRun` against late-writer clobbering.
+- **Unified cancellation propagation & teardown (#24):** Propagated `AbortSignal` through `proc.run` (with detached process-tree termination and exit awaiting), Supabase `startStack`/`stackCredentials`, MySQL/MariaDB readiness, sidecar provisioning, `waitForApp`, and `coolDown`, keeping teardown available after cancellation. Hardened GitHub Action (`action/run.mjs`) signal forwarding across repeated `SIGINT`/`SIGTERM` signals and graceful reporting after hard kills.
+
 ## [0.4.1] - 2026-12-23
 
 ### Changed

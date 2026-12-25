@@ -245,10 +245,15 @@ export default defineConfig({
 | `app.readyPath` | `/` | Path returning HTTP `< 500` when the app is ready |
 | `database` | `{ provider: 'supabase', ... }` | Database provider config (`supabase`, `mariadb`, or `mysql`) |
 | `supabase` | `{ dir: 'supabase', ... }` | Backwards-compatible shorthand for `database: { provider: 'supabase', ... }` |
+| `preflight` | `null` | Optional once-per-run command (or array of commands) run before starting any shard database or build (e.g. `npx tsc --noEmit`) |
 | `migrate` | `null` | Optional command run once per shard after database startup and before `seed` |
 | `seed` | `null` | Optional command run once per shard after database (and `migrate`) startup |
-| `ports` | `app: 3100, database: 24000 (supabase) / 33100 (mysql/mariadb)` | Base ports and step (`ports.supabase` kept as alias) |
-| `shards.max` | `8` | Upper shard limit (bounded by machine capacity in `doctor`) |
+| `ports` | `app: 3100, database: 24000 (supabase) / 33100 (mysql/mariadb), autoReplan: false` | Base ports, step (`ports.supabase` kept as alias), and optional automatic replanning for unpinned port groups |
+| `network.poolCapacity` | `null` | Optional known Docker bridge network pool size (otherwise reported as unknown unless exposed by Docker) |
+| `shards.max` | `8` | Upper shard limit (bounded by machine capacity and known Docker network capacity in `doctor`) |
+| `shards.setupConcurrency` | `null` | Optional cap on concurrent shard setup phases (`1..32`, or `null` for unlimited) |
+| `shards.reserve.networks` | `2` | Docker bridge network headroom reserved when pool capacity is known |
+| `scheduler` | `{ mode: 'independent', waitTimeoutSec: 600 }` | Host coordination across concurrent repositories (`independent`, `exclusive`, or `shared`) |
 | `env` | `{}` | Per-shard environment variables with placeholders |
 | `safety.allowHosts` | `127.0.0.1, localhost, ::1` | Allowed hosts for URL/DSN/host values in shard env |
 | `safety.passEnv` / `forbidEnv` | `[]` | Parent env allow-list / forbid-list |
@@ -256,6 +261,14 @@ export default defineConfig({
 | `temperatureGuard.maxC` | `100` | Pause builds if Linux CPU sensor reaches this temperature (`0` disables) |
 | `timeoutMin` | `60` | Total run timeout in minutes |
 | `strictCleanup` | `true` | Incomplete database or service cleanup returns exit code 2. Set to `false` to keep the test exit code and warn instead. |
+| `failFastSetup` | `true` | Stop queued/in-flight sibling shard setups after the first fatal setup error (ordinary test assertion failures continue) |
+
+### Ports, Docker networks, host scheduling and reliability
+
+- **Active port preflight & range overlap warnings:** Both `doctor` and `run` probe all active app, database, Supabase (accounting for `exclude` and disabled services) and published sidecar ports before any DB or build starts. DB-only mode (`app.start: null`) skips app port checks. Ports overlapping the host's probed ephemeral or reserved ranges produce a warning without assuming a universal Linux threshold. Pinned `ports.*` values are always honored; unpinned default blocks can automatically replan when `ports.autoReplan: true` or `scheduler.mode: 'shared'`. App readiness also verifies listener process-tree ownership so a post-preflight bind race with an unrelated server cannot pass readiness.
+- **Docker network capacity & pre-allocation rollback:** `doctor` reports per-shard network demand (0, 1 or 2 bridge networks per shard, including Supabase CLI networks and `network.internal`), known constraints (existing bridge networks, active reservations, `shards.reserve.networks` headroom) and unknown pool capacity separately without creating networks. Automatic shard plans explain capacity reductions; explicit `--shards` requests are never silently reduced and `isolateNetwork` is never silently disabled. Before DB startup, ShardStack pre-allocates owned networks and rolls back only its own networks if address pool exhaustion occurs partway through.
+- **Host coordination (`scheduler`):** Defaults to `independent` (no cross-repo blocking). Opt in to `exclusive` (one coordinated run at a time in FIFO order with bounded `waitTimeoutSec`) or `shared` (atomic admission of CPU, RAM, Docker networks and ports, automatically replanning unpinned ports around active runs). Coordination is scoped by **OS user**, **temporary directory (`TMPDIR`)**, and **Docker engine/context** (or an explicit `scheduler.scope` under the same OS user). `shardstack monitor` displays waiting reasons and effective allocations read-only.
+- **Race-safe locks, shared preflight & cancellation:** Output locks (`outDir`) stay held until after `timings.json`, `summary.json`, `last-run.json` and pruning complete, with atomic stale-lock takeover (handling PID reuse and partial writes) and a separate canonical `app.dir` mutation lock (serializing custom `outDir`s sharing one app directory while keeping distinct worktrees independent). Optional `preflight` runs once before any DB/build; `failFastSetup` stops redundant sibling setup on fatal setup errors while ordinary test failures continue; `SIGINT`, `SIGTERM` and timeouts propagate cleanly through provider commands, readiness waits, builds, test runners and the GitHub Action while preserving teardown.
 
 ### Test results and cleanup
 
@@ -291,7 +304,7 @@ ShardStack enforces multiple independent safety layers to prevent accidental con
 
 | Command | Options / Description |
 | --- | --- |
-| `shardstack run` | `--shards <n>`, `--files a,b`, `--dry-run` (plan only), `--cwd <dir>` |
+| `shardstack run` | `--shards <n>`, `--files a,b`, `--scheduler independent\|exclusive\|shared`, `--wait-timeout <sec>`, `--dry-run` (plan only), `--cwd <dir>` |
 | `shardstack monitor` | Observe runs for the current OS user. Output options `--once`, `--json`, `--jsonl` |
 | `shardstack doctor` | Checks Node.js, Docker, provider tools/files, safety, Playwright, machine capacity, and leftovers |
 | `shardstack clean` | Removes leftover Docker stacks/containers, networks, volumes, build folders, and locks from interrupted runs across all providers |

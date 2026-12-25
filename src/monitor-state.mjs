@@ -1,16 +1,34 @@
 import path from 'node:path';
 import { writeJson } from './state.mjs';
 
-// Only publish explicitly selected fields. Never persist commands, credentials or log text.
-export function createStatus(dir, runId, config, layout, plan) {
-  const shards = layout.map(({ index, projectId, web, db, supabase, services }) => ({
-    index, projectId, state: 'planned', plannedMs: plan[index - 1].ms, pids: {}, cleanup: 'idle',
+function buildShardEntries(config, layout, plan) {
+  return layout.map(({ index, projectId, web, db, supabase, services }) => ({
+    index,
+    projectId,
+    state: 'planned',
+    plannedMs: plan[index - 1]?.ms ?? 0,
+    pids: {},
+    cleanup: 'idle',
     ports: {
-      ...(config.app.start === null ? {} : { app: web }), db: db.port, ...supabase,
+      ...(config.app.start === null ? {} : { app: web }),
+      db: db.port,
+      ...supabase,
       ...Object.fromEntries(Object.entries(services ?? {}).map(([name, port]) => [`services.${name}`, port])),
     },
   }));
-  const data = { schemaVersion: 1, runId, provider: config.database.provider, runner: config.runner.type, shards };
+}
+
+// Only publish explicitly selected fields. Never persist commands, credentials or log text.
+export function createStatus(dir, runId, config, layout, plan) {
+  let shards = buildShardEntries(config, layout, plan);
+  const data = {
+    schemaVersion: 1,
+    runId,
+    provider: config.database.provider,
+    runner: config.runner.type,
+    scheduler: null,
+    shards,
+  };
   function publish() {
     try { writeJson(path.join(dir, 'status.json'), data); } catch { /* Optional telemetry. */ }
   }
@@ -18,14 +36,38 @@ export function createStatus(dir, runId, config, layout, plan) {
     phase(state) {
       data.state = state;
       if (state === 'cleaning') for (const s of shards) s.cleanup = 'cleaning';
-      if (state === 'running') data.started = Date.now();
-      if (state !== 'running' && state !== 'cleaning') {
+      if ((state === 'running' || state === 'waiting' || state === 'preflight') && !data.started) {
+        data.started = Date.now();
+      }
+      if (!['waiting', 'preflight', 'running', 'cleaning'].includes(state)) {
         data.ended = Date.now();
         for (const s of shards) if (s.cleanup === 'cleaning') s.cleanup = 'not_started';
       }
       publish();
     },
+    scheduler(info) {
+      data.scheduler = info ? {
+        mode: info.mode ?? null,
+        state: info.state ?? null,
+        reason: info.reason ?? null,
+        queuePosition: Number.isInteger(info.queuePosition) ? info.queuePosition : null,
+        heldBy: Array.isArray(info.heldBy) ? info.heldBy.filter((x) => typeof x === 'string') : [],
+        allocation: info.allocation ? {
+          shards: Number(info.allocation.shards),
+          cpuThreads: Number(info.allocation.cpuThreads),
+          ramGiB: Number(info.allocation.ramGiB),
+          networks: Number(info.allocation.networks),
+        } : null,
+      } : null;
+      publish();
+    },
+    setLayout(nextLayout, nextPlan) {
+      shards = buildShardEntries(config, nextLayout, nextPlan);
+      data.shards = shards;
+      publish();
+    },
     update(index, patch) {
+      if (!shards[index - 1]) return;
       Object.assign(shards[index - 1], patch);
       publish();
     },

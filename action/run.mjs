@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -8,13 +8,19 @@ const env = process.env;
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 
 function output(name, value) {
-  if (/[\r\n]/.test(value)) throw new Error('Invalid output path');
+  if (/[\r\n]/.test(String(value))) throw new Error('Invalid output path');
   appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`);
 }
 
-function report(id, code) {
+function report(id, code, receivedSignal = null) {
   const dir = path.resolve(env.INPUT_OUT_DIR || '.shardstack', 'runs', id);
   const file = path.join(dir, 'summary.json');
+  if (!existsSync(file)) {
+    output('run-id', id);
+    const reason = receivedSignal ? `terminated after ${receivedSignal}` : 'no summary written';
+    appendFileSync(env.GITHUB_STEP_SUMMARY, `### ShardStack · ${id} · exit ${code}\n\nRun aborted (${reason}).\n`);
+    return;
+  }
   const summary = read(file);
   if (summary.runId !== id || summary.exitCode !== code) throw new Error('Run summary mismatch');
   output('run-id', id);
@@ -33,7 +39,7 @@ function report(id, code) {
     const status = read(path.join(dir, 'status.json'));
     if (status.runId !== id) throw new Error('Run status mismatch');
     const shards = status.shards.map(s => {
-      const state = ['passed', 'failed', 'setup_failed', 'aborted'].includes(s.state) ? s.state : 'unknown';
+      const state = ['passed', 'failed', 'setup_failed', 'aborted', 'cancelled'].includes(s.state) ? s.state : 'unknown';
       const cleanup = ['done', 'incomplete', 'not_started'].includes(s.cleanup) ? s.cleanup : 'unknown';
       return { index: Number(s.index), state, cleanup, conflict: s.conflict === true,
         elapsedMs: s.ended - status.started, testStartedAt: ['passed', 'failed'].includes(state) ? s.stepStarted : null,
@@ -62,17 +68,31 @@ async function main() {
     child.once('error', reject);
     child.once('close', code => resolve(code ?? 2));
   });
-  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => child.kill(signal));
+  let receivedSignal = null;
+  const forward = (signal) => {
+    if (!receivedSignal) receivedSignal = signal;
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill(signal); } catch { /* already gone */ }
+    }
+  };
+  process.on('SIGINT', forward);
+  process.on('SIGTERM', forward);
   let id;
-  for await (const line of createInterface({ input: child.stdout })) {
-    console.log(line);
-    // Never fall back to a previous last-run.json after a preflight failure.
-    id ??= /^shardstack run ([a-z0-9]{8}): /.exec(line)?.[1];
+  let code;
+  try {
+    for await (const line of createInterface({ input: child.stdout })) {
+      console.log(line);
+      // Never fall back to a previous last-run.json after a preflight failure.
+      id ??= /^shardstack run ([a-z0-9]{8}): /.exec(line)?.[1];
+    }
+    code = await exit;
+  } finally {
+    process.off('SIGINT', forward);
+    process.off('SIGTERM', forward);
   }
-  const code = await exit;
   output('exit-code', code);
-  if (id) report(id, code);
-  else appendFileSync(env.GITHUB_STEP_SUMMARY, `### ShardStack · no run started · exit ${code}\n`);
+  if (id) report(id, code, receivedSignal);
+  else appendFileSync(env.GITHUB_STEP_SUMMARY, `### ShardStack · no run started · exit ${code}${receivedSignal ? ` (${receivedSignal})` : ''}\n`);
   return code;
 }
 

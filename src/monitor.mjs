@@ -76,6 +76,7 @@ export function snapshot(entries, { rows, ports, docker, now = Date.now(), root,
       };
     });
     runs.push({ runId, root: cwd, pid, alive, startedAt, state, provider: data?.provider ?? null, runner: data?.runner ?? null,
+      scheduler: data?.scheduler ?? null,
       elapsedMs: (data?.ended ?? now) - started, portConflicts, shards });
   }
   const staleLeftovers = docker ? { containers: 0, networks: 0, volumes: 0 } : null;

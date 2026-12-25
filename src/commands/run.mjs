@@ -1,32 +1,122 @@
-// `shardstack run`: lists the suite, plans the shards, gives every shard its own database instance,
-// app build (when configured) and app server, runs Playwright in all of them at once, checks the
-// result and removes everything it started, also when the run fails or is interrupted.
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+// `shardstack run`: lists the suite, plans the shards, coordinates host capacity and active ports,
+// runs optional shared preflight once, pre-allocates isolated Docker networks with rollback, gives
+// every shard its own database instance, app build (when configured) and app server, runs tests in
+// parallel with unified cancellation and setup fail-fast, cleans up completely, and publishes
+// race-safe results.
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { createBuildDir, removeBuilds, restoreNextEnv, snapshotNextEnv, startApp, stopApp, waitForApp } from '../build.mjs';
 import { checkDocker, checkEnv, checkFiles, checkNode, checkProviderTools, checkResources, failed } from '../checks.mjs';
 import { loadConfig } from '../config.mjs';
 import { baseEnv, commandProblems, dotEnvProblems, dryPlaceholders, envProblems, fill, fillEnv, passEnvProblems, placeholders, redactSecrets, userPassEnvValues } from '../env.mjs';
 import { sourceFingerprint } from '../fingerprint.mjs';
+import { createStatus } from '../monitor-state.mjs';
+import { networksPerShard, preallocateShardNetworks } from '../networks.mjs';
 import { BUILD_DIR_ENV } from '../next.mjs';
 import { filesByProject, layoutShards, planShards, selectFiles } from '../plan.mjs';
-import { checkPortFree, cpuTemperatureC, exited, startTree, stopTree } from '../platform.mjs';
+import { abortableSleep, checkPortFree, cpuTemperatureC, exited, startTree, stopTree } from '../platform.mjs';
+import { formatRangeOverlapWarning, resolvePortPlan } from '../ports.mjs';
 import { findAllStale, getProvider, removeAllStale } from '../providers/index.mjs';
 import { evaluate, timingsFrom } from '../report.mjs';
 import { listSuite, mergeRunnerReports, runShardTests } from '../runners/index.mjs';
+import { admitRun, PortConflictError, SchedulerTimeoutError } from '../scheduler.mjs';
 import { needsInternalNetwork, startShardServices, stopShardServices } from '../services.mjs';
-import { acquireLock, liveRunIds, newRunId, readSkips, readTimings, registerRun, saveTimings, writeJson } from '../state.mjs';
-import { createStatus } from '../monitor-state.mjs';
+import { acquireAppLock, acquireLock, liveRunIds, newRunId, publishLastRun, readSkips, readTimings, registerRun, saveTimings, writeJson } from '../state.mjs';
 import { MARK, bold, dim, green, red, say, seconds, shardLine, yellow } from '../ui.mjs';
 
 const KEEP_RUNS = 5;
 
+/** Simple FIFO async semaphore for bounded shard setup concurrency (`shards.setupConcurrency`). */
+function createSemaphore(limit) {
+  let available = limit;
+  const waiters = [];
+  return {
+    acquire(signal) {
+      if (signal?.aborted) return Promise.reject(new Error('run stopped'));
+      if (available > 0) {
+        available--;
+        return Promise.resolve();
+      }
+      return new Promise((resolve, reject) => {
+        const entry = { resolve, reject, signal };
+        const onAbort = () => {
+          const idx = waiters.indexOf(entry);
+          if (idx !== -1) waiters.splice(idx, 1);
+          reject(new Error('run stopped'));
+        };
+        entry.onAbort = onAbort;
+        signal?.addEventListener('abort', onAbort, { once: true });
+        waiters.push(entry);
+      });
+    },
+    release() {
+      const next = waiters.shift();
+      if (next) {
+        next.signal?.removeEventListener('abort', next.onAbort);
+        next.resolve();
+      } else {
+        available++;
+      }
+    },
+  };
+}
+
+const tailOf = (file, n = 10) => {
+  try {
+    return readFileSync(file, 'utf8').trim().split('\n').slice(-n).join('\n');
+  } catch {
+    return '';
+  }
+};
+
 /**
- * @param {{ root: string, shards?: number, files?: string[], dryRun?: boolean }} options
+ * Runs once-per-run invariant preflight command(s) before starting any shard database or build.
+ * Returns null on success, or `{ code, detail }` on failure.
+ */
+export async function runSharedPreflight(commands, { cwd, env, logPath, children, signal, secrets = [] }) {
+  const list = Array.isArray(commands) ? commands : (typeof commands === 'string' && commands.trim() ? [commands] : []);
+  if (!list.length) return null;
+  for (const command of list) {
+    if (signal?.aborted) return { code: 'RUN_ABORTED', detail: 'stopped with the run' };
+    const t0 = Date.now();
+    const child = startTree(command, { cwd, env, logPath });
+    children.add(child);
+    let code;
+    try {
+      code = await exited(child);
+    } finally {
+      children.delete(child);
+    }
+    if (signal?.aborted) return { code: 'RUN_ABORTED', detail: 'stopped with the run' };
+    if (code !== 0) {
+      const tail = redactSecrets(tailOf(logPath, 8), secrets);
+      const snippet = tail ? `\n${tail}` : '';
+      return {
+        code: 'PREFLIGHT_FAILED',
+        detail: `shared preflight failed (exit ${code}), see ${logPath}${snippet}`,
+      };
+    }
+    say(dim(`Preflight passed in ${seconds(Date.now() - t0)}`));
+  }
+  return null;
+}
+
+/**
+ * @param {{ root: string, shards?: number, files?: string[], dryRun?: boolean, schedulerMode?: string, waitTimeoutSec?: number }} options
  * @returns {Promise<number>} exit code: 0 green, 1 test failures, 2 the run itself is not trustworthy
  */
-export async function runCommand({ root, shards: requested, files, dryRun = false }) {
-  const config = await loadConfig(root);
+export async function runCommand({ root, shards: requested, files, dryRun = false, schedulerMode, waitTimeoutSec }) {
+  const loaded = await loadConfig(root);
+  const config = (schedulerMode !== undefined || waitTimeoutSec !== undefined)
+    ? {
+      ...loaded,
+      scheduler: {
+        ...loaded.scheduler,
+        ...(schedulerMode !== undefined ? { mode: schedulerMode } : {}),
+        ...(waitTimeoutSec !== undefined ? { waitTimeoutSec } : {}),
+      },
+    }
+    : loaded;
   const provider = getProvider(config.database.provider);
   const appDir = config.paths.app;
   const pwDir = path.dirname(config.paths.playwrightConfig);
@@ -44,7 +134,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     return 2;
   }
 
-  // 2. The suite and the plan.
+  // 2. The suite and capacity probe.
   const listing = await listSuite(config, {
     pwSearchDirs,
     env: { ...env0, ...fillEnv(config.env, dryPlaceholders(config, provider)) },
@@ -54,110 +144,365 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   const tests = selectFiles(all, files);
   if (!tests.length) { say(red('✗ No tests matched. Check runner.dir / runner.pattern or --files.')); return 2; }
   const groups = new Set(tests.map((t) => `${t.project}\u0000${t.file}`)).size;
-  const { count: capacity } = requested ? { count: requested } : await checkResources(config, root);
-  const count = Math.max(1, Math.min(requested ?? capacity, groups, config.shards.max));
-  const timings = readTimings(config.paths.out);
-  const plan = planShards(tests, timings, count);
-  const runId = newRunId();
-  const layout = layoutShards(count, runId, config.ports, provider, config.services);
-  const unit = config.runner.type === 'node-test' ? 'file' : 'test';
-  const quantity = n => `${n} ${unit}${n === 1 ? '' : 's'}`;
-  const selection = unit === 'file' ? quantity(groups) : `${tests.length} tests in ${groups} spec files`;
-  say(`${bold('shardstack')} ${dim(`run ${runId}`)}: ${selection}, ${count} shard${count === 1 ? '' : 's'}` +
-    `${requested ? '' : dim(` (machine allows ${capacity})`)}${plan.untimed ? dim(`, ${plan.untimed} without a recorded time`) : ''}`);
-  for (const s of plan.shards) {
-    const sh = layout[s.index - 1];
-    say(dim(`  shard ${s.index}: ${quantity(s.tests.length)}, ~${seconds(s.ms)}, ports app ${sh.web} / ${provider.portSummary(sh)}`));
-  }
-  if (dryRun) return 0;
+  const resources = await checkResources(config, root, { env: env0, docker: !dryRun });
+  const capacity = resources.count;
+  const limitingFactors = resources.explanation?.limitingFactors ?? [];
+  const perShardNets = networksPerShard(config);
 
-  // 3. Run.
-  const releaseLock = acquireLock(config.paths.out, runId);
+  // Enforce known Docker network capacity before provisioning: never silently reduce explicit
+  // --shards requests and never silently disable database.isolateNetwork.
+  const desiredCount = Math.max(1, Math.min(requested ?? capacity, groups, config.shards.max));
+  if (!dryRun && perShardNets.total > 0 && resources.networkCapacity?.confidence === 'known' && resources.networkCapacity.available !== null) {
+    const needed = desiredCount * perShardNets.total;
+    if (requested !== undefined && needed > resources.networkCapacity.available) {
+      say(red(`✗ Docker network capacity insufficient for --shards ${requested}: needs ${needed} networks (${desiredCount} × ${perShardNets.summary}), only ${resources.networkCapacity.available} available (pool ${resources.networkCapacity.totalCapacity}, existing ${resources.networkCapacity.existingBridgeNetworks}, headroom ${resources.networkCapacity.headroom}).`));
+      say(dim('  Lower --shards, run "npx shardstack clean", or expand Docker default-address-pools.'));
+      return 2;
+    }
+    if (requested === undefined && resources.explanation?.insufficientNetworks) {
+      say(red(`✗ Docker network capacity insufficient even for 1 shard: needs ${perShardNets.total} networks (${perShardNets.summary}), only ${resources.networkCapacity.available} available.`));
+      say(dim('  Run "npx shardstack clean" or expand Docker default-address-pools.'));
+      return 2;
+    }
+  }
+
+  const timings = readTimings(config.paths.out);
+  const runId = newRunId();
+  const unit = config.runner.type === 'node-test' ? 'file' : 'test';
+  const quantity = (n) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+  const selection = unit === 'file' ? quantity(groups) : `${tests.length} tests in ${groups} spec files`;
+
+  const printPlan = (count, plan, layout, replanned, overlaps) => {
+    const capNote = requested
+      ? ''
+      : dim(` (machine allows ${capacity}${limitingFactors.length ? `, limited by ${limitingFactors.join(', ')}` : ''})`);
+    say(`${bold('shardstack')} ${dim(`run ${runId}`)}: ${selection}, ${count} shard${count === 1 ? '' : 's'}${capNote}${plan.untimed ? dim(`, ${plan.untimed} without a recorded time`) : ''}`);
+    if (replanned?.length) {
+      say(yellow(`! Replanned automatic ports: ${replanned.map((r) => `${r.group} ${r.from}→${r.to}`).join(', ')}`));
+    }
+    const overlapMsg = formatRangeOverlapWarning(overlaps);
+    if (overlapMsg) {
+      say(yellow(`! Port range overlap: ${overlapMsg}`));
+    }
+    for (const s of plan.shards) {
+      const sh = layout[s.index - 1];
+      const appPart = config.app.start === null ? 'no app' : `app ${sh.web}`;
+      say(dim(`  shard ${s.index}: ${quantity(s.tests.length)}, ~${seconds(s.ms)}, ports ${appPart} / ${provider.portSummary(sh)}`));
+    }
+  };
+
+  if (dryRun) {
+    const dryPlan = planShards(tests, timings, desiredCount);
+    const resolved = await resolvePortPlan({
+      count: desiredCount,
+      runId,
+      config,
+      provider,
+      allowReplan: Boolean(config.ports.autoReplan || config.scheduler.mode === 'shared'),
+    });
+    printPlan(desiredCount, dryPlan, resolved.layout, resolved.replanned, resolved.overlaps);
+    if (!resolved.ok) {
+      for (const c of resolved.conflicts.slice(0, 5)) say(yellow(`! Port conflict: shard ${c.shard} ${c.name}:${c.port} (${c.reason})`));
+    }
+    return 0;
+  }
+
+  // 3. Run: acquire scoped locks immediately inside try/finally so nothing leaks on early errors.
+  const needsAppLock = config.app.build !== null || config.app.framework === 'next';
   const runDir = path.join(config.paths.out, 'runs', runId);
-  const unregister = registerRun(runId, root, runDir);
   const started = Date.now();
-  const status = createStatus(runDir, runId, config, layout, plan.shards);
-  let nextEnv = null;
-  let sourceStart = null;
-  const children = new Set();
-  const stacks = new Set();
+  const runAbort = new AbortController();
   let aborted = null;
+  let signalCount = 0;
+  const children = new Set();
+  const setupChildren = new Set();
+  const stacks = new Set();
+
   const abort = (reason) => {
     if (aborted) return;
     aborted = reason;
     say(red(`\nStopping: ${reason}`));
-    for (const child of children) stopTree(child, { graceMs: 5000 });
+    runAbort.abort(reason);
+    for (const child of children) stopTree(child, { graceMs: 5000 }).catch(() => {});
   };
-  const onSignal = (signal) => abort(`received ${signal}`);
-  let timeout = null;
+  const onSignal = (signal) => {
+    signalCount++;
+    if (signalCount === 1) {
+      abort(`received ${signal}`);
+    } else {
+      say(yellow(`\nReceived ${signal} again; finishing teardown…`));
+      for (const child of children) stopTree(child, { graceMs: 1000 }).catch(() => {});
+    }
+  };
 
+  let appLock = null;
+  let outLock = null;
+  let unregister = null;
+  let schedulerRelease = null;
+  let status = null;
+  let nextEnv = null;
+  let sourceStart = null;
+  let timeout = null;
+  let rollbackPrealloc = null;
+  let runEntered = false;
+  let count = desiredCount;
+  let plan = planShards(tests, timings, count);
+  let layout = layoutShards(count, runId, config.ports, provider, config.services);
+  let fatalError = null;
   const results = [];
   let cleanupFailed = [];
-  try {
-    mkdirSync(runDir, { recursive: true, mode: 0o700 });
-    writeJson(path.join(runDir, 'plan.json'), { runId, provider: provider.name, count, shards: plan.shards.map((s) => ({ index: s.index, ms: s.ms, groups: s.groups })) });
-    status.phase('running');
-    nextEnv = config.app.framework === 'next' ? snapshotNextEnv(appDir) : null;
-    sourceStart = sourceFingerprint(root);
-    process.on('SIGINT', onSignal);
-    process.on('SIGTERM', onSignal);
-    timeout = setTimeout(() => abort(`the run took longer than timeoutMin (${config.timeoutMin} min)`), config.timeoutMin * 60000);
+  let exitCode = 2;
 
-    // Stacks left by runs that died without cleaning up hold ports and memory.
-    const stale = findAllStale(liveRunIds());
-    for (const error of stale.errors) say(yellow(redactSecrets(error)));
-    if (stale.containers.length || stale.volumes.length || stale.networks.length) {
-      const removed = removeAllStale(stale);
-      for (const error of removed.errors.slice(stale.errors.length)) say(yellow(redactSecrets(error)));
-      say(dim(`Removed leftovers of earlier runs: ${removed.containers} containers, ${removed.volumes} volumes, ${removed.networks} networks.`));
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  try {
+    if (needsAppLock) appLock = acquireAppLock(appDir, runId);
+    outLock = acquireLock(config.paths.out, runId);
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    runEntered = true;
+    unregister = registerRun(runId, root, runDir);
+    status = createStatus(runDir, runId, config, layout, plan.shards);
+    timeout = setTimeout(() => abort(`the run took longer than timeoutMin (${config.timeoutMin} min)`), config.timeoutMin * 60000);
+    timeout.unref?.();
+
+    // 3a. Host scheduler admission + active port preflight (#19, #21).
+    if (config.scheduler.mode !== 'independent') {
+      status.phase('waiting');
+    }
+    let admitted = null;
+    try {
+      admitted = await admitRun({
+        runId,
+        root,
+        config,
+        provider,
+        requestedShards: requested,
+        groups,
+        hostProbe: { ...resources.probe, capacity, networkCapacity: resources.networkCapacity },
+        env: env0,
+        signal: runAbort.signal,
+        onWaiting: (waitInfo) => {
+          status.scheduler(waitInfo);
+          say(yellow(`Waiting (${waitInfo.mode}): ${waitInfo.reason}`));
+        },
+      });
+      schedulerRelease = admitted.release;
+      count = admitted.count;
+      layout = admitted.layout;
+      plan = planShards(tests, timings, count);
+      status.setLayout(layout, plan.shards);
+      if (config.scheduler.mode !== 'independent') {
+        status.scheduler({
+          mode: config.scheduler.mode,
+          state: 'admitted',
+          reason: null,
+          queuePosition: null,
+          heldBy: [],
+          allocation: admitted.allocation,
+        });
+      }
+      printPlan(count, plan, layout, admitted.replanned, admitted.overlaps);
+      writeJson(path.join(runDir, 'plan.json'), {
+        runId,
+        provider: provider.name,
+        count,
+        ports: admitted.effectivePorts,
+        allocation: admitted.allocation,
+        shards: plan.shards.map((s) => ({ index: s.index, ms: s.ms, groups: s.groups })),
+      });
+    } catch (error) {
+      if (aborted || runAbort.signal.aborted) {
+        printPlan(count, plan, layout, [], null);
+      } else if (error instanceof PortConflictError) {
+        printPlan(count, plan, layout, [], null);
+        fatalError = { code: 'PORT_CONFLICT', detail: error.message };
+      } else if (error instanceof SchedulerTimeoutError) {
+        printPlan(count, plan, layout, [], null);
+        fatalError = { code: 'SCHEDULER_TIMEOUT', detail: error.message };
+      } else {
+        throw error;
+      }
     }
 
-    const outcomes = await Promise.all(plan.shards.map((s) => runShard({
-      status, config, provider, pwSearchDirs, env0, runId, runDir, total: count,
-      shard: layout[s.index - 1], files: filesByProject(s), children, stacks, isAborted: () => aborted,
-    })));
-    results.push(...outcomes);
+    // 3b. Clean leftovers from crashed previous runs (never touches live runs).
+    if (!fatalError && !aborted) {
+      const stale = findAllStale(liveRunIds());
+      for (const error of stale.errors) say(yellow(redactSecrets(error)));
+      if (stale.containers.length || stale.volumes.length || stale.networks.length) {
+        const removed = removeAllStale(stale);
+        for (const error of removed.errors.slice(stale.errors.length)) say(yellow(redactSecrets(error)));
+        say(dim(`Removed leftovers of earlier runs: ${removed.containers} containers, ${removed.volumes} volumes, ${removed.networks} networks.`));
+      }
+    }
+
+    // 3c. Shared once-per-run preflight checks before any DB or build (#23).
+    if (!fatalError && !aborted && config.preflight) {
+      status.phase('preflight');
+      const preflightRes = await runSharedPreflight(config.preflight, {
+        cwd: config.root,
+        env: env0,
+        logPath: path.join(runDir, 'preflight.log'),
+        children,
+        signal: runAbort.signal,
+      });
+      if (preflightRes && !aborted) {
+        fatalError = preflightRes;
+      }
+    }
+
+    // 3d. Pre-allocate ShardStack-owned Docker networks before starting any DB or build (#20).
+    let preallocatedNetworks = null;
+    if (!fatalError && !aborted) {
+      status.phase('running');
+      nextEnv = config.app.framework === 'next' ? snapshotNextEnv(appDir) : null;
+      sourceStart = sourceFingerprint(root);
+      try {
+        const prealloc = await preallocateShardNetworks(layout, {
+          config,
+          provider,
+          env: env0,
+          signal: runAbort.signal,
+        });
+        preallocatedNetworks = prealloc.created;
+        rollbackPrealloc = prealloc.rollback;
+      } catch (error) {
+        if (!aborted && error.code !== 'RUN_ABORTED') {
+          if (error.rollbackErrors?.length) {
+            say(yellow(`Network rollback warnings: ${error.rollbackErrors.join('; ')}`));
+          }
+          fatalError = { code: error.code || 'NETWORK_CREATE_FAILED', detail: error.message };
+        }
+      }
+    }
+
+    // 3e. Execute shards in parallel (with optional setupConcurrency and failFastSetup).
+    if (!fatalError && !aborted) {
+      for (const s of plan.shards) {
+        const sh = layout[s.index - 1];
+        const workdir = path.join(runDir, `shard-${sh.index}`, 'stack');
+        stacks.add({ shard: sh, workdir });
+      }
+      // Once stacks are registered, teardown owns network cleanup (no duplicate prealloc rollback).
+      rollbackPrealloc = null;
+
+      const setupAbort = new AbortController();
+      let firstSetupCause = null;
+      const onSetupFailure = (shardIndex, message) => {
+        if (firstSetupCause) return;
+        firstSetupCause = { shard: shardIndex, message };
+        if (config.failFastSetup) {
+          setupAbort.abort(firstSetupCause);
+          for (const child of setupChildren) stopTree(child, { graceMs: 5000 }).catch(() => {});
+        }
+      };
+      const setupSemaphore = config.shards.setupConcurrency ? createSemaphore(config.shards.setupConcurrency) : null;
+
+      const outcomes = await Promise.all(plan.shards.map((s) => runShard({
+        status,
+        config,
+        provider,
+        pwSearchDirs,
+        env0,
+        runId,
+        runDir,
+        total: count,
+        shard: layout[s.index - 1],
+        files: filesByProject(s),
+        children,
+        setupChildren,
+        stacks,
+        runSignal: runAbort.signal,
+        setupAbort,
+        getFirstSetupCause: () => firstSetupCause,
+        onSetupFailure,
+        setupSemaphore,
+        preallocatedNetworks,
+        isAborted: () => aborted,
+      })));
+      results.push(...outcomes);
+    }
   } finally {
     if (timeout) clearTimeout(timeout);
-    status.phase('cleaning');
-    say(dim('Cleaning up…'));
+    if (status) status.phase('cleaning');
+    if (runEntered) say(dim('Cleaning up…'));
     await Promise.all([...children].map((c) => stopTree(c, { graceMs: 5000 })));
-    cleanupFailed = await cleanupStacks([...stacks], {
-      stopServices: stopShardServices,
-      remove: (shard, workdir) => provider.remove(shard, { workdir, env: env0 }),
-      update: status.update,
-    });
-    if (config.app.build !== null) removeBuilds(appDir, runId);
+    if (stacks.size) {
+      cleanupFailed = await cleanupStacks([...stacks], {
+        stopServices: stopShardServices,
+        remove: (shard, workdir) => provider.remove(shard, { workdir, env: env0 }),
+        update: status.update,
+      });
+    } else if (rollbackPrealloc) {
+      const rbErrors = await rollbackPrealloc();
+      if (rbErrors.length) say(yellow(`Network rollback warnings: ${rbErrors.join('; ')}`));
+    }
+    if (config.app.build !== null && appLock) removeBuilds(appDir, runId);
     if (nextEnv) restoreNextEnv(nextEnv);
+    // App mutations are complete; release appLock before final output publication.
+    if (appLock) { appLock(); appLock = null; }
+    // Release host scheduler reservation immediately once all Docker/app resources are torn down.
+    if (schedulerRelease) { schedulerRelease(); schedulerRelease = null; }
+    if (status) {
+      status.phase(aborted ? 'aborted' : fatalError ? 'failed' : results.length === count ? 'finished' : 'interrupted');
+    }
+    if (unregister) { unregister(); unregister = null; }
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
-    status.phase(aborted ? 'aborted' : results.length === count ? 'finished' : 'interrupted');
-    unregister();
-    releaseLock();
+
+    // 4. Verdict & Race-Safe Publication (STILL holding outLock until all writes finish — #22).
+    if (runEntered) {
+      try {
+        const sourceEnd = sourceStart ? sourceFingerprint(root) : null;
+        const evaluation = {
+          cleanupFailed,
+          strictCleanup: config.strictCleanup,
+          inventory: listing.tests.map((t) => t.key),
+          aborted,
+          fatalError,
+          planned: tests.map((t) => t.key),
+          support: [...support],
+          runId,
+          shards: results,
+          skips: config.skips,
+          allowedSkips,
+          sourceStart,
+          sourceEnd,
+        };
+        const verdict = evaluateAndSaveTimings(evaluation, config.paths.out, all.map((t) => t.key), { lock: outLock });
+        const htmlReport = (!fatalError && !aborted && results.length)
+          ? await mergeRunnerReports(config, { appDir, pwSearchDirs, runDir, env: env0 })
+          : null;
+        const summary = {
+          runId,
+          cleanupFailed,
+          provider: provider.name,
+          startedAt: new Date(started).toISOString(),
+          durationMs: Date.now() - started,
+          shards: count,
+          ...verdict,
+          htmlReport,
+        };
+        writeJson(path.join(runDir, 'summary.json'), summary);
+        publishLastRun(config.paths.out, summary, { lock: outLock });
+        pruneRuns(path.join(config.paths.out, 'runs'));
+        printVerdict(summary, runDir, root);
+        exitCode = verdict.exitCode;
+      } finally {
+        if (outLock) { outLock(); outLock = null; }
+      }
+    } else {
+      if (outLock) { outLock(); outLock = null; }
+    }
   }
 
-  // 4. Verdict.
-  const sourceEnd = sourceFingerprint(root);
-  const evaluation = {
-    cleanupFailed, strictCleanup: config.strictCleanup,
-    inventory: listing.tests.map(t => t.key), aborted,
-    planned: tests.map((t) => t.key), support: [...support], runId, shards: results,
-    skips: config.skips, allowedSkips, sourceStart, sourceEnd,
-  };
-  const verdict = evaluateAndSaveTimings(evaluation, config.paths.out, all.map(t => t.key));
-  const htmlReport = await mergeRunnerReports(config, { appDir, pwSearchDirs, runDir, env: env0 });
-  const summary = { runId, cleanupFailed, provider: provider.name, startedAt: new Date(started).toISOString(), durationMs: Date.now() - started, shards: count, ...verdict, htmlReport };
-  writeJson(path.join(runDir, 'summary.json'), summary);
-  writeJson(path.join(config.paths.out, 'last-run.json'), summary);
-  pruneRuns(path.join(config.paths.out, 'runs'));
-  printVerdict(summary, runDir, root);
-  return verdict.exitCode;
+  return exitCode;
 }
 
-export function evaluateAndSaveTimings(evaluation, outDir, existingKeys) {
+export function evaluateAndSaveTimings(evaluation, outDir, existingKeys, { lock } = {}) {
   const verdict = evaluate(evaluation);
   const measured = timingsFrom(evaluation, verdict);
-  if (measured) saveTimings(outDir, measured, existingKeys);
+  if (measured) saveTimings(outDir, measured, existingKeys, { lock });
   return verdict;
 }
 
@@ -171,31 +516,59 @@ export async function cleanupStacks(stacks, { stopServices, remove, update }) {
     update(shard.index, { cleanup: failed ? 'incomplete' : 'done' });
     return failed ? shard.index : null;
   }));
-  return results.filter(index => index !== null);
+  return results.filter((index) => index !== null);
 }
 
 /** Waits while the CPU is at or above the configured limit (at most ten minutes). */
-async function coolDown(maxC, index, isAborted) {
+async function coolDown(maxC, index, signal) {
   if (!maxC) return;
   const deadline = Date.now() + 10 * 60000;
   let told = false;
-  while (Date.now() < deadline && !isAborted()) {
+  while (Date.now() < deadline && !signal?.aborted) {
     const temp = cpuTemperatureC();
     if (temp === null || temp < maxC) return;
     if (!told) { shardLine(index, yellow(`CPU at ${temp} °C, waiting to cool below ${maxC} °C`)); told = true; }
-    await new Promise((r) => setTimeout(r, 10000));
+    if (!(await abortableSleep(10000, signal))) return;
   }
 }
 
-async function runShard({ status, config, provider, pwSearchDirs, env0, runId, runDir, total, shard, files, children, stacks, isAborted }) {
+async function runShard({
+  status,
+  config,
+  provider,
+  pwSearchDirs,
+  env0,
+  runId,
+  runDir,
+  total,
+  shard,
+  files,
+  children,
+  setupChildren,
+  stacks,
+  runSignal,
+  setupAbort,
+  getFirstSetupCause,
+  onSetupFailure,
+  setupSemaphore,
+  preallocatedNetworks,
+  isAborted,
+}) {
   const dir = path.join(runDir, `shard-${shard.index}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const log = (name) => path.join(dir, `${name}.log`);
   const appUrl = `http://127.0.0.1:${shard.web}`;
-  const result = { index: shard.index, report: null, exitCode: null, setupError: null };
+  const result = { index: shard.index, report: null, exitCode: null, setupError: null, cancelled: false, cancelledBy: null };
+  const setupSignal = AbortSignal.any([runSignal, setupAbort.signal]);
   const update = (patch) => status.update(shard.index, patch);
-  const step = async (state, name, fn) => {
-    if (isAborted()) throw new Error('run stopped');
+  const checkSetupAbort = () => {
+    if (runSignal.aborted || isAborted()) throw new Error('run stopped');
+    if (setupAbort.signal.aborted) throw Object.assign(new Error('setup cancelled'), { setupCancelled: true });
+  };
+
+  const step = async (state, name, fn, { isSetup = true } = {}) => {
+    if (isSetup) checkSetupAbort();
+    else if (runSignal.aborted || isAborted()) throw new Error('run stopped');
     const t0 = Date.now();
     update({ state, stepStarted: t0 });
     const value = await fn();
@@ -203,12 +576,14 @@ async function runShard({ status, config, provider, pwSearchDirs, env0, runId, r
     return value;
   };
   const pids = {};
-  const track = (child, role = 'step') => {
+  const track = (child, role = 'step', { isSetup = false } = {}) => {
     children.add(child);
+    if (isSetup) setupChildren.add(child);
     pids[role] = child.pid;
     update({ pids });
     child.once('close', () => {
       children.delete(child);
+      setupChildren.delete(child);
       if (pids[role] === child.pid) {
         delete pids[role];
         update({ pids });
@@ -216,14 +591,30 @@ async function runShard({ status, config, provider, pwSearchDirs, env0, runId, r
     });
     return child;
   };
+
   let server = null;
   let shardSecrets = [];
+  let inSetup = true;
+  let holdingPermit = false;
+
   try {
+    checkSetupAbort();
+    if (setupSemaphore) {
+      update({ state: 'queued' });
+      await setupSemaphore.acquire(setupSignal);
+      holdingPermit = true;
+      checkSetupAbort();
+    }
+
     const workdir = path.join(dir, 'stack');
     provider.prepare(shard, { config, workdir, appUrl });
     stacks.add({ shard, workdir });
-    await step('db_starting', 'database up', () => provider.start(shard, { config, workdir, env: env0, isAborted }));
-    const creds = await provider.credentials(shard, { config, workdir, env: env0 });
+    await step('db_starting', 'database up', () => provider.start(shard, {
+      config, workdir, env: env0, isAborted: () => setupSignal.aborted, signal: setupSignal, preallocatedNetworks,
+    }));
+    const creds = await provider.credentials(shard, {
+      config, workdir, env: env0, isAborted: () => setupSignal.aborted, signal: setupSignal,
+    });
     shardSecrets = [creds.password, creds.rootPassword, creds.serviceRoleKey, creds.secretKey, creds.jwtSecret].filter(Boolean);
     const values = placeholders(shard, creds, { runId, total }, provider, config);
     const shardEnv = fillEnv(config.env, values);
@@ -264,19 +655,21 @@ async function runShard({ status, config, provider, pwSearchDirs, env0, runId, r
 
     if (needsInternalNetwork(config) || Object.keys(config.services ?? {}).length) {
       await step('services_starting', 'services up', () => startShardServices(shard, {
-        config, values, fill, fillEnv, env: env0, isAborted, secrets: shardSecrets,
+        config, values, fill, fillEnv, env: env0, isAborted: () => setupSignal.aborted, signal: setupSignal, secrets: shardSecrets, preallocatedNetworks,
       }));
     }
 
     if (config.migrate) {
       await step('migrating', 'migrated', async () => {
-        const code = await exited(track(startTree(preCommands.migrate, { cwd: config.root, env, logPath: log('migrate') })));
+        const code = await exited(track(startTree(preCommands.migrate, { cwd: config.root, env, logPath: log('migrate') }), 'step', { isSetup: true }));
+        checkSetupAbort();
         if (code !== 0) throw new Error(`migrate command failed (exit ${code}), see ${log('migrate')}`);
       });
     }
     if (config.seed) {
       await step('seeding', 'seeded', async () => {
-        const code = await exited(track(startTree(preCommands.seed, { cwd: config.root, env, logPath: log('seed') })));
+        const code = await exited(track(startTree(preCommands.seed, { cwd: config.root, env, logPath: log('seed') }), 'step', { isSetup: true }));
+        checkSetupAbort();
         if (code !== 0) throw new Error(`seed command failed (exit ${code}), see ${log('seed')}`);
       });
     }
@@ -289,10 +682,11 @@ async function runShard({ status, config, provider, pwSearchDirs, env0, runId, r
       const filledBuild = fill(config.app.build, commandValues);
       const buildProblems = commandProblems({ 'app.build': filledBuild }, config.safety, shardContext);
       if (buildProblems.length) throw new Error(`unsafe build command: ${buildProblems.join('; ')}`);
-      await coolDown(config.temperatureGuard.maxC, shard.index, isAborted);
+      await coolDown(config.temperatureGuard.maxC, shard.index, setupSignal);
       await step('building', 'app built', async () => {
-        const child = track(startTree(filledBuild, { cwd: config.paths.app, env: { ...env, [BUILD_DIR_ENV]: buildDir }, logPath: log('build') }));
+        const child = track(startTree(filledBuild, { cwd: config.paths.app, env: { ...env, [BUILD_DIR_ENV]: buildDir }, logPath: log('build') }), 'step', { isSetup: true });
         const code = await exited(child);
+        checkSetupAbort();
         if (code !== 0) throw new Error(`app build failed (exit ${code}), see ${log('build')}`);
       });
     }
@@ -302,27 +696,60 @@ async function runShard({ status, config, provider, pwSearchDirs, env0, runId, r
       const startProblems = commandProblems({ 'app.start': filledStart }, config.safety, shardContext);
       if (startProblems.length) throw new Error(`unsafe start command: ${startProblems.join('; ')}`);
       await checkPortFree(shard.web, '127.0.0.1');
-      server = track(startApp({ command: filledStart, appDir: config.paths.app, env, buildDir, logPath: log('app') }), 'app');
-      await step('app_starting', 'app up', () => waitForApp(`${appUrl}${config.app.readyPath}`, { child: server, timeoutSec: config.app.readyTimeoutSec }));
+      checkSetupAbort();
+      server = track(startApp({ command: filledStart, appDir: config.paths.app, env, buildDir, logPath: log('app') }), 'app', { isSetup: true });
+      await step('app_starting', 'app up', () => waitForApp(`${appUrl}${config.app.readyPath}`, {
+        child: server,
+        timeoutSec: config.app.readyTimeoutSec,
+        signal: setupSignal,
+      }));
+      // App is up; remove from setupChildren so sibling failFastSetup does not abruptly kill an active server outside setup.
+      setupChildren.delete(server);
     }
+
+    inSetup = false;
+    if (holdingPermit) {
+      setupSemaphore.release();
+      holdingPermit = false;
+    }
+
     const outcome = await step('testing', 'tests done', () => runShardTests(config, {
-      shard, total, runId, runDir, shardDir: dir, files, appUrl, env, pwSearchDirs, values: commandValues, shardContext, track: (child) => track(child, 'runner'), log, secrets: shardSecrets,
-    }));
+      shard, total, runId, runDir, shardDir: dir, files, appUrl, env, pwSearchDirs, values: commandValues, shardContext,
+      track: (child) => track(child, 'runner', { isSetup: false }), log, secrets: shardSecrets,
+    }), { isSetup: false });
     result.exitCode = outcome.exitCode;
     result.report = outcome.report;
     if (outcome.setupError) result.setupError = outcome.setupError;
   } catch (error) {
-    if (isAborted()) {
+    if (isAborted() || runSignal.aborted) {
       result.setupError = 'stopped with the run';
+    } else if (inSetup && (error.setupCancelled || setupAbort.signal.aborted)) {
+      const cause = getFirstSetupCause();
+      result.cancelled = true;
+      result.cancelledBy = cause?.shard ?? null;
+      shardLine(shard.index, dim(`setup cancelled${cause ? ` after shard ${cause.shard} failed` : ''}`));
     } else {
       const safeMessage = redactSecrets(error.message, shardSecrets);
       result.setupError = safeMessage;
       shardLine(shard.index, red(safeMessage.split('\n')[0]));
       writeFileSync(log('error'), `${redactSecrets(error.stack ?? error.message, shardSecrets)}\n`, { mode: 0o600 });
+      if (inSetup) onSetupFailure(shard.index, safeMessage);
     }
   } finally {
-    const state = isAborted() ? 'aborted' : result.setupError ? 'setup_failed' : result.exitCode === 0 ? 'passed' : 'failed';
-    const conflict = /EADDRINUSE|already in use|port is already allocated|address in use/i.test(result.setupError ?? '');
+    if (holdingPermit) {
+      setupSemaphore.release();
+      holdingPermit = false;
+    }
+    const state = (isAborted() || runSignal.aborted)
+      ? 'aborted'
+      : result.cancelled
+        ? 'cancelled'
+        : result.setupError
+          ? 'setup_failed'
+          : result.exitCode === 0
+            ? 'passed'
+            : 'failed';
+    const conflict = /EADDRINUSE|already in use|port is already allocated|address in use|held by an unrelated process/i.test(result.setupError ?? '');
     update({ state, ended: Date.now(), conflict });
     if (server) await stopApp(server);
   }
@@ -346,13 +773,13 @@ function printVerdict(summary, runDir, root) {
   const { counts, failures, warnings } = summary;
   const rel = (p) => path.relative(root, p);
   const aborted = summary.problems.find((p) => p.code === 'RUN_ABORTED');
-  // After a stop, every unfinished test is "not run"; the stop is the one thing to report.
-  // After a shard fails to come up, its tests are "not run"; the failure is the thing to report.
+  const fatal = summary.problems.find((p) => ['PREFLIGHT_FAILED', 'PORT_CONFLICT', 'NETWORK_POOL_EXHAUSTED', 'NETWORK_CREATE_FAILED', 'SCHEDULER_TIMEOUT'].includes(p.code));
   const setupFailed = summary.problems.some((p) => p.code === 'SHARD_SETUP_FAILED');
   const notRun = summary.problems.filter((p) => p.code === 'TEST_NOT_RUN').length;
   const problems = aborted ? [aborted, ...summary.problems.filter((p) => p.code === 'SHARD_SETUP_FAILED' && p.detail !== 'stopped with the run')]
-    : setupFailed ? [...summary.problems.filter((p) => p.code !== 'TEST_NOT_RUN'), ...(notRun ? [{ code: 'TEST_NOT_RUN', detail: `${notRun} planned tests did not run because their shard did not come up` }] : [])]
-    : summary.problems;
+    : (fatal || setupFailed)
+      ? [...summary.problems.filter((p) => p.code !== 'TEST_NOT_RUN'), ...(notRun ? [{ code: 'TEST_NOT_RUN', detail: `${notRun} planned tests did not run because ${fatal ? 'the run stopped before shard execution' : 'their shard did not come up'}` }] : [])]
+      : summary.problems;
   const list = (items, show) => {
     for (const item of items.slice(0, LIST_LIMIT)) show(item);
     if (items.length > LIST_LIMIT) say(dim(`  … and ${items.length - LIST_LIMIT} more (see summary.json)`));
@@ -361,9 +788,9 @@ function printVerdict(summary, runDir, root) {
   list(failures, (f) => say(`${MARK.fail} ${f.key} ${dim(`(shard ${f.shard})`)}${f.error ? `\n    ${plain(f.error).split('\n')[0]}` : ''}`));
   // Cleanup guidance must stay visible even when the issue list is truncated.
   if (summary.cleanupFailed.length) say(yellow(`CLEANUP_INCOMPLETE on shards ${summary.cleanupFailed.join(', ')}. Inspect resources and run "npx shardstack clean" before reuse.`));
-  list(problems.filter(p => p.code !== 'CLEANUP_INCOMPLETE'), (p) => say(`${MARK.fail} ${bold(p.code)}${p.key ? ` ${p.key}` : ''}${p.shard ? dim(` (shard ${p.shard})`) : ''}${p.detail ? `: ${plain(p.detail)}` : ''}`));
-  list(warnings.filter(w => w.code !== 'CLEANUP_INCOMPLETE'), (w) => say(`${MARK.warn} ${w.code} ${w.key ?? ''}${w.detail ? dim(`: ${w.detail}`) : ''}`));
-  list(summary.skippedTests, t => say(dim(`  ${t.status}: ${t.key}${t.reason ? ': ' + t.reason : ''}`)));
+  list(problems.filter((p) => p.code !== 'CLEANUP_INCOMPLETE'), (p) => say(`${MARK.fail} ${bold(p.code)}${p.key ? ` ${p.key}` : ''}${p.shard ? dim(` (shard ${p.shard})`) : ''}${p.detail ? `: ${plain(p.detail)}` : ''}`));
+  list(warnings.filter((w) => w.code !== 'CLEANUP_INCOMPLETE'), (w) => say(`${MARK.warn} ${w.code} ${w.key ?? ''}${w.detail ? dim(`: ${w.detail}`) : ''}`));
+  list(summary.skippedTests, (t) => say(dim(`  ${t.status}: ${t.key}${t.reason ? ': ' + t.reason : ''}`)));
   const line = `${counts.passed} passed, ${counts.failed} failed, ${counts.flaky} flaky, ${counts.skipped} skipped` + (counts.todo ? `, ${counts.todo} todo` : '') +
     `${counts.missing ? `, ${counts.missing} not run` : ''}${counts.unplanned ? `, ${counts.unplanned} unplanned` : ''} in ${seconds(summary.durationMs)}`;
   say('');

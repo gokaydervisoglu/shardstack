@@ -40,20 +40,36 @@ export const OWN_PROJECT_ID = /^ss_[a-z0-9]{8}_\d{1,2}$/;
 export const runIdOfProject = (projectId) => projectId.split('_')[1];
 
 /**
- * The largest shard count the machine carries: bounded by CPU threads, free memory, free disk and
- * free file-watch instances; never below one and never above `max`.
+ * Computes the automatic shard count along with the individual per-resource ceilings and which
+ * factor(s) reduced the plan below `shards.max`.
  */
-export function autoShardCount({ cpuThreads, availableGiB, freeGiB, freeWatches = Infinity }, shards) {
+export function explainAutoShardCount({ cpuThreads, availableGiB, freeGiB, freeWatches = Infinity, freeNetworks = Infinity, networksPerShard = 0 }, shards) {
   const per = shards.perShard;
   const reserve = shards.reserve;
-  const limits = [
-    shards.max,
-    Math.floor(cpuThreads / per.cpuThreads),
-    Math.floor((availableGiB - reserve.ramGiB) / per.ramGiB),
-    Math.floor((freeGiB - reserve.diskGiB) / per.diskGiB),
-    Math.floor((freeWatches - WATCH_RESERVE) / WATCHES_PER_SHARD),
-  ];
-  return Math.max(1, Math.min(...limits));
+  const limits = {
+    max: shards.max,
+    cpu: Math.floor(cpuThreads / per.cpuThreads),
+    ram: Math.floor((availableGiB - reserve.ramGiB) / per.ramGiB),
+    disk: Math.floor((freeGiB - reserve.diskGiB) / per.diskGiB),
+    watches: Number.isFinite(freeWatches) ? Math.floor((freeWatches - WATCH_RESERVE) / WATCHES_PER_SHARD) : Infinity,
+    networks: (networksPerShard > 0 && Number.isFinite(freeNetworks)) ? Math.floor(freeNetworks / networksPerShard) : Infinity,
+  };
+  const rawMin = Math.min(...Object.values(limits));
+  const count = Math.max(1, rawMin);
+  const limitingFactors = Object.entries(limits)
+    .filter(([key, value]) => key !== 'max' && value < shards.max && value === rawMin)
+    .map(([key]) => key);
+  const insufficientNetworks = Number.isFinite(limits.networks) && limits.networks < 1;
+  return { count, rawMin, limits, limitingFactors, insufficientNetworks };
+}
+
+/**
+ * The largest shard count the machine carries: bounded by CPU threads, free memory, free disk,
+ * free file-watch instances and (when known) available Docker networks; never below one and never
+ * above `max`.
+ */
+export function autoShardCount(probe, shards) {
+  return explainAutoShardCount(probe, shards).count;
 }
 
 /** inotify instances a shard holds (its app server and Playwright) and those always left to the developer. */
