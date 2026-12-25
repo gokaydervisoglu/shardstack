@@ -9,15 +9,27 @@ export type Placeholder =
   | `{service.${string}.container}` | `{service.${string}.port}` | `{service.${string}.url}`
   | '{supabase.url}' | '{supabase.dbUrl}' | '{supabase.anonKey}' | '{supabase.serviceRoleKey}'
   | '{supabase.publishableKey}' | '{supabase.secretKey}' | '{supabase.jwtSecret}' | '{supabase.mailUrl}'
-  | '{shard.index}' | '{shard.total}' | '{run.id}';
+  | '{shard.index}' | '{shard.total}' | '{run.id}'
+  | '{run.dir}' | '{shard.dir}' | '{shard.outputDir}';
+
+export interface SubnetPoolConfig {
+  /** IPv4 CIDR block reserved for ShardStack-managed networks (e.g. "10.220.0.0/16"). */
+  base: string;
+  /** Subnet prefix size allocated per network (default 24). */
+  size?: number;
+}
 
 export interface NetworkConfig {
-  /** Create an additional air-gapped `--internal` Docker bridge network per shard and connect the DB container to it. Default false */
+  /** Create an additional air-gapped `--internal` Docker bridge network per shard and connect the DB container to it (uses `gateway_mode_ipv4=isolated` on Docker 28+ with fallback on older engines). Default false */
   internal?: boolean;
   /** DNS alias under which the shard's database container is reachable on the internal network. Default "db" */
   dbAlias?: string;
   /** Optional known total bridge network pool size on this Docker engine (e.g. from default-address-pools). Default null (unknown) */
   poolCapacity?: number | null;
+  /** Reuse idle per-slot, per-OS-user bridge networks across runs to avoid host IP address churn (opt-in; remove idle ones with `shardstack clean --networks`). Default false */
+  reuse?: boolean;
+  /** Optional explicit IPv4 CIDR pool for ShardStack-created networks. Default null */
+  subnetPool?: SubnetPoolConfig | null;
 }
 
 export interface SchedulerConfig {
@@ -65,6 +77,15 @@ export interface SidecarServiceConfig {
   readOnly?: boolean;
 }
 
+export interface SupabaseAuthConfig {
+  /** Redirect rewrite mode: "preserve" (default, preserves wildcards, empty lists and distinct local ports without adding `/**`) or "legacy" (old catch-all behavior). */
+  redirectMode?: 'preserve' | 'legacy';
+  /** Explicit origin mapping (`"http://127.0.0.1:3001": "{service.admin.url}"` or `"{app.url}"`) applied to redirect URLs, email subjects and isolated template copies. */
+  originMap?: Record<string, string>;
+  /** Adapt configured origins inside private copies of Auth email templates and subjects in each shard workdir (never writes through symlinks or modifies source files). Default true */
+  adaptEmailTemplates?: boolean;
+}
+
 export interface SupabaseDatabaseConfig {
   provider: 'supabase';
   /** Folder holding config.toml or config.jsonc, migrations and seed. Default "supabase" */
@@ -73,6 +94,8 @@ export interface SupabaseDatabaseConfig {
   exclude?: string[];
   /** Give every shard its own Docker network bound to 127.0.0.1. Default true */
   isolateNetwork?: boolean;
+  /** Auth redirect fidelity, explicit origin mapping and isolated email template adaptation. */
+  auth?: SupabaseAuthConfig;
 }
 
 export interface MysqlDatabaseConfig {
@@ -181,6 +204,8 @@ export interface ShardstackConfig {
     exclude?: string[];
     /** Give every shard its own Docker network bound to 127.0.0.1. Default true */
     isolateNetwork?: boolean;
+    /** Auth redirect fidelity, explicit origin mapping and isolated email template adaptation. */
+    auth?: SupabaseAuthConfig;
   };
   /** Optional air-gapped internal Docker network configuration per shard. */
   network?: NetworkConfig;

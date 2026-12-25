@@ -481,7 +481,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
           if (!res.errors.length) discardTrackedOwnerFile(shard.projectId);
           return res.errors;
         },
-        remove: (shard, workdir) => provider.remove(shard, { workdir, env: env0 }),
+        remove: (shard, workdir) => provider.remove(shard, { workdir, env: env0, reuseNetwork: Boolean(config.network?.reuse) }),
         update: status.update,
       });
     } else if (rollbackPrealloc) {
@@ -645,7 +645,8 @@ async function runShard({
   isAborted,
 }) {
   const dir = path.join(runDir, `shard-${shard.index}`);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const shardOutputDir = path.join(dir, 'artifacts');
+  mkdirSync(shardOutputDir, { recursive: true, mode: 0o700 });
   const log = (name) => path.join(dir, `${name}.log`);
   const appUrl = `http://127.0.0.1:${shard.web}`;
   const result = { index: shard.index, report: null, exitCode: null, setupError: null, cancelled: false, cancelledBy: null };
@@ -727,7 +728,7 @@ async function runShard({
       config, workdir, env: env0, isAborted: () => setupSignal.aborted, signal: setupSignal,
     });
     shardSecrets = [creds.password, creds.rootPassword, creds.serviceRoleKey, creds.secretKey, creds.jwtSecret].filter(Boolean);
-    const values = placeholders(shard, creds, { runId, total }, provider, config);
+    const values = placeholders(shard, creds, { runId, total, runDir, shardDir: dir, shardOutputDir }, provider, config);
     const shardEnv = fillEnv(config.env, values);
     const dbContainers = [...(provider.shardDbContainers?.(shard) ?? [])];
     if (needsInternalNetwork(config) && dbContainers.length) {
@@ -762,7 +763,13 @@ async function runShard({
       ...dotEnvProblems(pwSearchDirs, config.env, config.safety, shardContext, config.root),
     ];
     if (problems.length) throw new Error(`unsafe shard env: ${problems.join('; ')}`);
-    const env = { ...env0, ...shardEnv };
+    const env = {
+      ...env0,
+      SHARDSTACK_RUN_DIR: runDir,
+      SHARDSTACK_SHARD_DIR: dir,
+      SHARDSTACK_SHARD_OUTPUT_DIR: shardOutputDir,
+      ...shardEnv,
+    };
 
     if (needsInternalNetwork(config) || Object.keys(config.services ?? {}).length) {
       await step('services_starting', 'services', 'services up', () => startShardServices(shard, {

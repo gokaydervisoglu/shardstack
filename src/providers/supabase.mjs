@@ -2,9 +2,13 @@
 // contract while preserving every existing Supabase feature and default.
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
+import { fill } from '../env.mjs';
+import { layoutServicePorts, servicePlaceholders } from '../services.mjs';
 import {
   CONFIG_NAMES,
   createWorkdir,
+  extractSupabaseAuthMeta,
+  isExactHttpOrigin,
   shardConfigText,
   findStale,
   removeStack,
@@ -12,7 +16,9 @@ import {
   stackCredentials,
   startStack,
   supabaseConfigFile,
+  validateTemplatePaths,
 } from '../supabase.mjs';
+import { dbNetworkOf } from '../networks.mjs';
 import { run } from '../proc.mjs';
 
 /** Supabase services an E2E suite rarely needs; excluding them saves memory per shard. */
@@ -33,6 +39,23 @@ function compareVersions(a, b) {
   return 0;
 }
 
+export function resolveAuthOriginMap(originMap, shard, appUrl, config = null) {
+  if (!originMap || typeof originMap !== 'object' || Array.isArray(originMap)) return {};
+  const values = {
+    'app.url': appUrl,
+    ...(config ? servicePlaceholders(shard, config) : {}),
+  };
+  const out = {};
+  for (const [from, rawTo] of Object.entries(originMap)) {
+    const resolved = fill(rawTo, values);
+    if (!isExactHttpOrigin(resolved)) {
+      throw new Error(`supabase.auth.originMap["${from}"] resolved to "${resolved}", which is not a valid http(s)://host[:port] origin`);
+    }
+    out[from] = resolved;
+  }
+  return out;
+}
+
 export const supabaseProvider = {
   name: 'supabase',
   cleanupKey: 'supabase',
@@ -41,6 +64,11 @@ export const supabaseProvider = {
     dir: 'supabase',
     exclude: DEFAULT_EXCLUDES,
     isolateNetwork: true,
+    auth: Object.freeze({
+      redirectMode: 'preserve',
+      originMap: Object.freeze({}),
+      adaptEmailTemplates: true,
+    }),
   }),
   defaultPorts: Object.freeze({ database: 24000, step: 10, minStep: 10 }),
   defaultPerShard: Object.freeze({ ramGiB: 1.5, cpuThreads: 2.5, diskGiB: 0.6 }),
@@ -49,6 +77,34 @@ export const supabaseProvider = {
     if (typeof db?.dir !== 'string' || !db.dir.trim()) problems.push(`${prefix}.dir must be a non-empty string`);
     if (!Array.isArray(db?.exclude)) problems.push(`${prefix}.exclude must be an array of service names`);
     if (typeof db?.isolateNetwork !== 'boolean') problems.push(`${prefix}.isolateNetwork must be a boolean`);
+    if (db?.auth !== undefined) {
+      if (!db.auth || typeof db.auth !== 'object' || Array.isArray(db.auth)) {
+        problems.push(`${prefix}.auth must be an object`);
+      } else {
+        if (db.auth.redirectMode !== undefined && !['preserve', 'legacy'].includes(db.auth.redirectMode)) {
+          problems.push(`${prefix}.auth.redirectMode must be "preserve" or "legacy"`);
+        }
+        if (db.auth.adaptEmailTemplates !== undefined && typeof db.auth.adaptEmailTemplates !== 'boolean') {
+          problems.push(`${prefix}.auth.adaptEmailTemplates must be a boolean`);
+        }
+        if (db.auth.originMap !== undefined) {
+          if (!db.auth.originMap || typeof db.auth.originMap !== 'object' || Array.isArray(db.auth.originMap)) {
+            problems.push(`${prefix}.auth.originMap must map origin strings to target origin strings`);
+          } else {
+            for (const [from, to] of Object.entries(db.auth.originMap)) {
+              if (!isExactHttpOrigin(from)) {
+                problems.push(`${prefix}.auth.originMap key "${from}" must be an http(s)://host[:port] origin`);
+              }
+              if (typeof to !== 'string' || !to.trim()) {
+                problems.push(`${prefix}.auth.originMap["${from}"] must be a non-empty origin string or placeholder`);
+              } else if (!to.includes('{') && !isExactHttpOrigin(to)) {
+                problems.push(`${prefix}.auth.originMap["${from}"] must be an http(s)://host[:port] origin or placeholder template`);
+              }
+            }
+          }
+        }
+      }
+    }
   },
 
   resolvePaths(root, db) {
@@ -98,8 +154,25 @@ export const supabaseProvider = {
     try {
       const file = supabaseConfigFile(config.paths.supabase);
       if (file) {
-        const shard = { projectId: 'ss_dryrun00_1', ...this.layoutPorts(1, config.ports) };
-        shardConfigText(file, readFileSync(file, 'utf8'), shard, `http://127.0.0.1:${config.ports.app + 1}`);
+        const text = readFileSync(file, 'utf8');
+        const appUrl = `http://127.0.0.1:${config.ports.app + 1}`;
+        const svcPorts = layoutServicePorts(1, config.ports, config.services);
+        const shard = {
+          projectId: 'ss_dryrun00_1',
+          ...this.layoutPorts(1, config.ports),
+          ...(Object.keys(svcPorts).length ? { services: svcPorts } : {}),
+        };
+        const auth = config.database?.auth ?? {};
+        const originMap = resolveAuthOriginMap(auth.originMap, shard, appUrl, config);
+        shardConfigText(file, text, shard, appUrl, {
+          redirectMode: auth.redirectMode ?? 'preserve',
+          originMap,
+          adaptEmailTemplates: auth.adaptEmailTemplates !== false,
+        });
+        if (auth.adaptEmailTemplates !== false) {
+          const meta = extractSupabaseAuthMeta(file, text);
+          if (meta.templates.length) validateTemplatePaths(config.paths.supabase, config.root, meta.templates);
+        }
       }
       return [file
         ? { name: 'Supabase project', level: 'pass', detail: rel(file) }
@@ -110,7 +183,6 @@ export const supabaseProvider = {
   },
 
   dryCredentials(shard, config = null) {
-    const isolateNetwork = config?.database?.isolateNetwork ?? true;
     return {
       url: `http://127.0.0.1:${shard.supabase.api}`,
       dbUrl: `postgresql://postgres:postgres@127.0.0.1:${shard.supabase.db}/postgres`,
@@ -121,13 +193,12 @@ export const supabaseProvider = {
       jwtSecret: 'shardstack-dry-run',
       mailUrl: `http://127.0.0.1:${shard.supabase.inbucket}`,
       container: `supabase_db_${shard.projectId}`,
-      network: isolateNetwork ? `${shard.projectId}_net` : `supabase_network_${shard.projectId}`,
+      network: dbNetworkOf(shard, config, { providerName: 'supabase' }),
     };
   },
 
   placeholders(shard, creds, config = null) {
     const parsed = safeParseUrl(creds.dbUrl);
-    const isolateNetwork = config?.database?.isolateNetwork ?? true;
     return {
       'supabase.url': creds.url,
       'supabase.dbUrl': creds.dbUrl,
@@ -144,14 +215,26 @@ export const supabaseProvider = {
       'db.user': parsed?.username ? decodeURIComponent(parsed.username) : 'postgres',
       'db.password': parsed?.password ? decodeURIComponent(parsed.password) : 'postgres',
       'db.container': creds.container ?? `supabase_db_${shard.projectId}`,
-      'db.network': creds.network ?? (isolateNetwork ? `${shard.projectId}_net` : `supabase_network_${shard.projectId}`),
+      'db.network': creds.network ?? dbNetworkOf(shard, config, { providerName: 'supabase' }),
     };
   },
 
   envHint: 'shard values must point to this machine; use {supabase.url}, {supabase.dbUrl} and {app.url}',
 
   prepare(shard, { config, workdir, appUrl }) {
-    createWorkdir(shard, { supabaseDir: config.paths.supabase, workdir, appUrl });
+    const auth = config.database?.auth ?? {};
+    const originMap = resolveAuthOriginMap(auth.originMap, shard, appUrl, config);
+    createWorkdir(shard, {
+      supabaseDir: config.paths.supabase,
+      workdir,
+      appUrl,
+      root: config.root,
+      auth: {
+        redirectMode: auth.redirectMode ?? 'preserve',
+        originMap,
+        adaptEmailTemplates: auth.adaptEmailTemplates !== false,
+      },
+    });
   },
 
   async start(shard, { config, workdir, env, signal = null, isAborted = null, preallocatedNetworks = null }) {
@@ -164,6 +247,9 @@ export const supabaseProvider = {
       signal,
       isAborted,
       preallocatedNetworks,
+      networkName: dbNetworkOf(shard, config, { providerName: 'supabase' }),
+      reuseNetwork: Boolean(config.network?.reuse),
+      subnetPool: config.network?.subnetPool ?? null,
     });
   },
 
@@ -171,8 +257,8 @@ export const supabaseProvider = {
     return stackCredentials(shard, { workdir, env, signal, isAborted });
   },
 
-  async remove(shard, { workdir, env }) {
-    await removeStack(shard, { workdir, env });
+  async remove(shard, { workdir, env, reuseNetwork = false }) {
+    await removeStack(shard, { workdir, env, reuseNetwork });
   },
 
   findStale(liveRunIds) {

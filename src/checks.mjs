@@ -85,6 +85,20 @@ export async function checkProviderTools(config, env, cwd) {
   return out;
 }
 
+/**
+ * Inspects a Next.js config file for ShardStack integration and production-safe conditional loading (#35).
+ * @returns {{ status: 'missing' | 'conditional' | 'unconditional' }}
+ */
+export function inspectNextConfig(source) {
+  const text = String(source ?? '');
+  if (!text.includes('withShardBuild')) return { status: 'missing' };
+  const hasGuard = /SHARDSTACK_BUILD_DIR/.test(text);
+  const staticImport = /^\s*import\s+[^;]*\bfrom\s+['"]shardstack\/next['"]/m.test(text);
+  const topLevelRequire = /^\s*(?:const|let|var)\s+[^=\n]*=\s*require\s*\(\s*['"]shardstack\/next['"]\s*\)/m.test(text);
+  if (hasGuard && !staticImport && !topLevelRequire) return { status: 'conditional' };
+  return { status: 'unconditional' };
+}
+
 export function checkFiles(config) {
   const out = [];
   const rel = (p) => path.relative(config.root, p) || '.';
@@ -115,8 +129,16 @@ export function checkFiles(config) {
   if (config.app.framework === 'next') {
     const file = ['next.config.ts', 'next.config.mjs', 'next.config.js', 'next.config.cjs', 'next.config.mts'].map((n) => path.join(config.paths.app, n)).find(existsSync);
     if (!file) out.push(warn('Next config', 'no next.config file; each shard needs withShardBuild() to build into its own folder', 'run "npx shardstack init"'));
-    else if (!readFileSync(file, 'utf8').includes('withShardBuild')) out.push(fail('Next config', `${rel(file)} does not use withShardBuild()`, 'wrap the exported config: export default withShardBuild(config)'));
-    else out.push(pass('Next config', `${rel(file)} uses withShardBuild()`));
+    else {
+      const inspected = inspectNextConfig(readFileSync(file, 'utf8'));
+      if (inspected.status === 'missing') {
+        out.push(fail('Next config', `${rel(file)} does not use withShardBuild()`, 'guard shardstack/next with process.env.SHARDSTACK_BUILD_DIR (see "npx shardstack init")'));
+      } else if (inspected.status === 'unconditional') {
+        out.push(warn('Next config', `${rel(file)} loads shardstack/next unconditionally (may fail in production without devDependencies)`, 'guard with process.env.SHARDSTACK_BUILD_DIR'));
+      } else {
+        out.push(pass('Next config', `${rel(file)} uses withShardBuild() conditionally`));
+      }
+    }
   }
   const gitignore = path.join(config.root, '.gitignore');
   const ignored = existsSync(gitignore) && /(^|\n)\/?\.shardstack\/?(\n|$)/.test(readFileSync(gitignore, 'utf8'));
@@ -148,6 +170,9 @@ export function checkEnv(config, parentEnv = process.env) {
       if (svc.env) serviceEnvs[name] = fillEnv(svc.env, values);
       if (Array.isArray(svc.command) && svc.command.length) {
         serviceCommands[`services.${name}.command`] = svc.command.map((a) => fill(a, values)).join(' ');
+      }
+      if (Array.isArray(svc.volumes) && svc.volumes.length) {
+        for (const vol of svc.volumes) fill(vol, values);
       }
     }
   } catch (error) {

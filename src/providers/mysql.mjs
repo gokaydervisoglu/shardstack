@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
+import { dbNetworkOf, ensureReusableNetwork, REUSABLE_LABEL, reusableNetworkName } from '../networks.mjs';
 import { redactSecrets } from '../env.mjs';
 import { OWN_PROJECT_ID, runIdOfProject } from '../plan.mjs';
 import { abortableSleep, checkPortFree, verifyMysqlHostEndpoint } from '../platform.mjs';
@@ -42,7 +43,7 @@ export const containerOf = (shard) => `${shard.projectId}_db`;
 export const networkOf = (shard) => `${shard.projectId}_net`;
 
 /** Generates URL- and shell-safe high-entropy credentials for one shard. */
-export function generateCredentials(shard, dbConfig) {
+export function generateCredentials(shard, dbConfig, { reuseNetwork = false, owner = ownerId() } = {}) {
   const password = randomBytes(18).toString('base64url');
   const rootPassword = randomBytes(18).toString('base64url');
   const host = '127.0.0.1';
@@ -51,7 +52,7 @@ export function generateCredentials(shard, dbConfig) {
   const user = dbConfig.user;
   const url = `mysql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:${port}/${encodeURIComponent(database)}`;
   const container = containerOf(shard);
-  const network = dbConfig.isolateNetwork ? networkOf(shard) : '';
+  const network = dbConfig.isolateNetwork ? (reuseNetwork ? reusableNetworkName(port, owner) : networkOf(shard)) : '';
   return { host, port, database, user, password, rootPassword, url, container, network };
 }
 
@@ -63,7 +64,7 @@ export const CONTAINER_CAPS = Object.freeze(['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 
  * Secrets are passed by name only (`-e MARIADB_PASSWORD`) so values never appear in argv / `ps`.
  * Containers run with `--init`, `no-new-privileges`, and dropped capabilities (least privilege).
  */
-export function buildDockerRunSpec(dialect, shard, dbConfig, creds, { root, initDir = null, owner = ownerId() }) {
+export function buildDockerRunSpec(dialect, shard, dbConfig, creds, { root, initDir = null, owner = ownerId(), networkName = null }) {
   const info = DIALECTS[dialect];
   if (!info) throw new Error(`unknown MySQL dialect: ${dialect}`);
   if (!OWN_PROJECT_ID.test(shard.projectId)) throw new Error(`refusing to start a container with a foreign project id: ${shard.projectId}`);
@@ -75,6 +76,8 @@ export function buildDockerRunSpec(dialect, shard, dbConfig, creds, { root, init
     [`${p}_USER`]: creds.user,
     [`${p}_PASSWORD`]: creds.password,
   };
+
+  const resolvedNetwork = dbConfig.isolateNetwork ? (networkName || creds?.network || networkOf(shard)) : '';
 
   const args = [
     'run', '-d', '--init',
@@ -90,7 +93,7 @@ export function buildDockerRunSpec(dialect, shard, dbConfig, creds, { root, init
     '-p', `127.0.0.1:${shard.db.port}:3306`,
   ];
 
-  if (dbConfig.isolateNetwork) args.push('--network', networkOf(shard));
+  if (resolvedNetwork) args.push('--network', resolvedNetwork);
   if (dbConfig.tmpfs) args.push('--tmpfs', '/var/lib/mysql');
   if (initDir) args.push('-v', `${initDir}:/docker-entrypoint-initdb.d:ro`);
   if (dbConfig.timezone && !/^[+-]\d{2}:\d{2}$/.test(dbConfig.timezone)) args.push('-e', `TZ=${dbConfig.timezone}`);
@@ -109,7 +112,7 @@ export function buildDockerRunSpec(dialect, shard, dbConfig, creds, { root, init
   if (Array.isArray(dbConfig.args) && dbConfig.args.length) serverArgs.push(...dbConfig.args);
   args.push(...serverArgs);
 
-  return { args, secretEnv, containerName: containerOf(shard), networkName: networkOf(shard) };
+  return { args, secretEnv, containerName: containerOf(shard), networkName: resolvedNetwork };
 }
 
 /**
@@ -182,7 +185,7 @@ async function verifyStartedContainer(shard, env, signal = null) {
   verifyContainerBinding(list[0], shard);
 }
 
-function cleanupShardDocker(shard, owner = ownerId()) {
+function cleanupShardDocker(shard, owner = ownerId(), { reuseNetwork = false } = {}) {
   if (!OWN_PROJECT_ID.test(shard.projectId)) throw new Error(`refusing to remove foreign project id: ${shard.projectId}`);
   const filters = [
     '--filter', `label=${MANAGED_LABEL}=true`,
@@ -193,8 +196,10 @@ function cleanupShardDocker(shard, owner = ownerId()) {
   if (ids.length) dockerSync(['rm', '-f', '-v', ...ids]);
   const volumes = dockerSync(['volume', 'ls', '-q', ...filters]).split(/\s+/).filter(Boolean);
   if (volumes.length) dockerSync(['volume', 'rm', '-f', ...volumes]);
-  const nets = dockerSync(['network', 'ls', '-q', ...filters]).split(/\s+/).filter(Boolean);
-  if (nets.length) dockerSync(['network', 'rm', ...nets]);
+  if (!reuseNetwork) {
+    const nets = dockerSync(['network', 'ls', '-q', ...filters]).split(/\s+/).filter(Boolean);
+    if (nets.length) dockerSync(['network', 'rm', ...nets]);
+  }
 }
 
 async function waitForReady(dialect, shard, { timeoutSec, env, isAborted, signal = null, secrets = [] }) {
@@ -248,8 +253,8 @@ export function findStaleMysql(liveRunIds, owner = ownerId()) {
     .map((l) => l.split('\t')).filter(([, project]) => stale(project)).map(([id]) => id);
   const volumes = lines(['volume', 'ls', ...ownerFilters, '--format', `{{.Name}}\t{{.Label "${PROJECT_LABEL}"}}`])
     .map((l) => l.split('\t')).filter(([, project]) => stale(project)).map(([name]) => name);
-  const networks = lines(['network', 'ls', ...ownerFilters, '--format', `{{.Name}}\t{{.Label "${PROJECT_LABEL}"}}`])
-    .map((l) => l.split('\t')).filter(([, project]) => stale(project)).map(([name]) => name);
+  const networks = lines(['network', 'ls', ...ownerFilters, '--format', `{{.Name}}\t{{.Label "${PROJECT_LABEL}"}}\t{{.Label "${REUSABLE_LABEL}"}}`])
+    .map((l) => l.split('\t')).filter(([, project, reusable]) => reusable !== 'true' && stale(project)).map(([name]) => name);
   return { containers, volumes, networks, errors };
 }
 
@@ -384,7 +389,6 @@ export function createMysqlProvider(dialect) {
       const database = config?.database?.database ?? 'shardstack';
       const user = config?.database?.user ?? 'shardstack';
       const port = shard.db.port;
-      const isolateNetwork = config?.database?.isolateNetwork ?? true;
       return {
         host: '127.0.0.1',
         port,
@@ -394,12 +398,11 @@ export function createMysqlProvider(dialect) {
         rootPassword: 'shardstack-dry-run-root',
         url: `mysql://${user}:shardstack-dry-run@127.0.0.1:${port}/${database}`,
         container: containerOf(shard),
-        network: isolateNetwork ? networkOf(shard) : '',
+        network: dbNetworkOf(shard, config, { providerName: dialect }),
       };
     },
 
     placeholders(shard, creds, config = null) {
-      const isolateNetwork = config?.database?.isolateNetwork ?? true;
       return {
         'db.url': creds.url,
         'db.host': creds.host,
@@ -409,7 +412,7 @@ export function createMysqlProvider(dialect) {
         'db.password': creds.password,
         'db.rootPassword': creds.rootPassword,
         'db.container': creds.container ?? containerOf(shard),
-        'db.network': creds.network ?? (isolateNetwork ? networkOf(shard) : ''),
+        'db.network': creds.network ?? dbNetworkOf(shard, config, { providerName: dialect }),
       };
     },
 
@@ -418,7 +421,9 @@ export function createMysqlProvider(dialect) {
     prepare(shard, { config, workdir }) {
       rmSync(workdir, { recursive: true, force: true });
       mkdirSync(workdir, { recursive: true, mode: 0o700 });
-      activeCredentials.set(shard.projectId, generateCredentials(shard, config.database));
+      activeCredentials.set(shard.projectId, generateCredentials(shard, config.database, {
+        reuseNetwork: Boolean(config?.network?.reuse),
+      }));
     },
 
     async start(shard, { config, env, isAborted, signal = null, preallocatedNetworks = null }) {
@@ -431,26 +436,38 @@ export function createMysqlProvider(dialect) {
 
       const canonicalInitDir = config.paths.initDir ? realpathSync(config.paths.initDir) : null;
       const owner = ownerId();
+      const reuseNetwork = Boolean(config.network?.reuse);
+      const networkName = dbNetworkOf(shard, config, { owner, providerName: dialect });
       const spec = buildDockerRunSpec(dialect, shard, config.database, creds, {
         root: config.root,
         initDir: canonicalInitDir,
         owner,
+        networkName,
       });
 
       try {
         if (config.database.isolateNetwork && !preallocatedNetworks?.has(spec.networkName)) {
-          const net = await run('docker', [
-            'network', 'create', '--driver', 'bridge',
-            '--opt', `${BINDING_OPTION}=127.0.0.1`,
-            '--label', `${MANAGED_LABEL}=true`,
-            '--label', `${OWNER_LABEL}=${owner}`,
-            '--label', `${PROJECT_LABEL}=${shard.projectId}`,
-            '--label', `${PROVIDER_LABEL}=${dialect}`,
-            '--label', `${ROOT_LABEL}=${config.root}`,
-            spec.networkName,
-          ], { env, timeoutMs: 20000, signal });
-          if (net.aborted) throw new Error('run stopped');
-          if (net.code !== 0) throw new Error(`docker network create failed: ${tail(net.err || net.out, 5)}`);
+          if (reuseNetwork) {
+            await ensureReusableNetwork(spec.networkName, shard.db.port, {
+              env,
+              owner,
+              subnetPool: config.network?.subnetPool ?? null,
+              signal,
+            });
+          } else {
+            const net = await run('docker', [
+              'network', 'create', '--driver', 'bridge',
+              '--opt', `${BINDING_OPTION}=127.0.0.1`,
+              '--label', `${MANAGED_LABEL}=true`,
+              '--label', `${OWNER_LABEL}=${owner}`,
+              '--label', `${PROJECT_LABEL}=${shard.projectId}`,
+              '--label', `${PROVIDER_LABEL}=${dialect}`,
+              '--label', `${ROOT_LABEL}=${config.root}`,
+              spec.networkName,
+            ], { env, timeoutMs: 20000, signal });
+            if (net.aborted) throw new Error('run stopped');
+            if (net.code !== 0) throw new Error(`docker network create failed: ${tail(net.err || net.out, 5)}`);
+          }
         }
 
         checkAbort();
@@ -467,8 +484,8 @@ export function createMysqlProvider(dialect) {
           secrets: [creds.password, creds.rootPassword],
         });
       } catch (error) {
-        // Fail-safe rollback: never leave an unverified or half-started container/network running.
-        try { cleanupShardDocker(shard, owner); } catch { /* best-effort rollback */ }
+        // Fail-safe rollback: never leave an unverified or half-started container running.
+        try { cleanupShardDocker(shard, owner, { reuseNetwork }); } catch { /* best-effort rollback */ }
         throw error;
       }
     },
@@ -479,11 +496,11 @@ export function createMysqlProvider(dialect) {
       return creds;
     },
 
-    async remove(shard, { workdir }) {
+    async remove(shard, { workdir, reuseNetwork = false }) {
       activeCredentials.delete(shard.projectId);
       const problems = [];
       try {
-        cleanupShardDocker(shard);
+        cleanupShardDocker(shard, ownerId(), { reuseNetwork });
       } catch (error) {
         problems.push(`docker cleanup: ${tail(error.stderr ?? error.message, 3)}`);
       }

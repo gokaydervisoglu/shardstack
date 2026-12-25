@@ -19,6 +19,21 @@ inputs:
   install:
     description: Run npm ci in the project before testing
     default: 'false'
+  timing-cache:
+    description: Opt-in validated timing history cache ('false', 'true', or 'restore-only')
+    default: 'false'
+  timing-cache-dir:
+    description: Optional persistent directory on self-hosted runners for scoped timing history
+    default: ''
+  timing-cache-key-prefix:
+    description: Cache key prefix for timing history entries
+    default: 'shardstack-timings'
+  timing-cache-profile:
+    description: Optional runner capacity profile identifier (defaults to OS/arch/CPU count)
+    default: ''
+  timing-cache-save:
+    description: Save policy ('auto', 'always', or 'never'; untrusted fork/pull_request_target contexts never save)
+    default: 'auto'
 outputs:
   exit-code:
     description: CLI exit code
@@ -38,6 +53,12 @@ outputs:
   shard-report:
     description: Sanitized shard metrics suitable for artifact upload
     value: ${{ steps.run.outputs.shard-report }}
+  timing-cache-hit:
+    description: Whether validated timing history was restored before planning
+    value: ${{ steps.run.outputs.timing-cache-hit }}
+  timing-cache-saved:
+    description: Whether verified timing history was saved after the run
+    value: ${{ steps.run.outputs.timing-cache-saved }}
 runs:
   using: composite
   steps:
@@ -45,6 +66,28 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       run: npm ci
+    - id: timing-prep
+      if: inputs.timing-cache == 'true' || inputs.timing-cache == 'restore-only'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_WORKING_DIR: ${{ inputs.working-directory }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_TIMING_CACHE: ${{ inputs.timing-cache }}
+        INPUT_TIMING_CACHE_DIR: ${{ inputs.timing-cache-dir }}
+        INPUT_TIMING_CACHE_KEY_PREFIX: ${{ inputs.timing-cache-key-prefix }}
+        INPUT_TIMING_CACHE_PROFILE: ${{ inputs.timing-cache-profile }}
+        INPUT_TIMING_CACHE_SAVE: ${{ inputs.timing-cache-save }}
+      run: node "$GITHUB_ACTION_PATH/action/timing-cache.mjs" prepare
+    - id: timing-restore
+      if: (inputs.timing-cache == 'true' || inputs.timing-cache == 'restore-only') && inputs.timing-cache-dir == ''
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.timing-prep.outputs.staging-file }}
+        key: ${{ steps.timing-prep.outputs.save-key }}
+        restore-keys: |
+          ${{ steps.timing-prep.outputs.restore-prefix }}
     - id: run
       shell: bash
       working-directory: ${{ inputs.working-directory }}
@@ -52,6 +95,13 @@ runs:
         INPUT_SHARDS: ${{ inputs.shards }}
         INPUT_FILES: ${{ inputs.files }}
         INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_WORKING_DIR: ${{ inputs.working-directory }}
+        INPUT_TIMING_CACHE: ${{ inputs.timing-cache }}
+        INPUT_TIMING_CACHE_DIR: ${{ inputs.timing-cache-dir }}
+        INPUT_TIMING_CACHE_KEY_PREFIX: ${{ inputs.timing-cache-key-prefix }}
+        INPUT_TIMING_CACHE_PROFILE: ${{ inputs.timing-cache-profile }}
+        INPUT_TIMING_CACHE_SAVE: ${{ inputs.timing-cache-save }}
+        TIMING_CACHE_STAGING_FILE: ${{ steps.timing-prep.outputs.staging-file }}
         SAMPLE_HOST: ${{ inputs.sample-host }}
       run: |
         if [[ "$SAMPLE_HOST" == "true" ]]; then
@@ -60,3 +110,10 @@ runs:
           exec node "$GITHUB_ACTION_PATH/action/sample.mjs" "$report" node "$GITHUB_ACTION_PATH/action/run.mjs"
         fi
         exec node "$GITHUB_ACTION_PATH/action/run.mjs"
+    - id: timing-save
+      if: always() && inputs.timing-cache == 'true' && inputs.timing-cache-dir == '' && steps.timing-prep.outputs.allow-save == 'true' && steps.run.outputs.timing-cache-saved == 'true' && steps.run.outputs.timing-cache-key != ''
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.timing-prep.outputs.staging-file }}
+        key: ${{ steps.run.outputs.timing-cache-key }}

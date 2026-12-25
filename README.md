@@ -178,6 +178,22 @@ The Action runs the local CLI and writes a GitHub Job Summary. For a subdirector
 
 Outputs include `exit-code`, `run-id`, `summary-path`, and, when available, `report-path` and `shard-report` (shard metrics JSON). Files stay on the runner unless uploaded separately. On dedicated Linux runners, `sample-host: 'true'` adds `host-report` with system-wide CPU and memory measurements.
 
+To persist validated timing history across clean CI checkouts (#36), enable the opt-in `timing-cache` input (scopes entries by repository, suite, runner profile and schema version; rotates keys; saves only verified measurements; never caches reports, logs or secrets; blocks untrusted fork / `pull_request_target` writes; test names appear in cached timing keys):
+
+```yaml
+      - uses: gokaydervisoglu/shardstack@action-v1.0.0 # or newer Action release containing timing-cache
+        with:
+          shards: '3'
+          timing-cache: 'true'
+          # Self-hosted persistent directory (skips actions/cache):
+          # timing-cache-dir: /var/cache/shardstack-timings
+          # Optional capacity profile override:
+          # timing-cache-profile: self-hosted-4cpu
+          # Set timing-cache: 'false' to disable, or 'restore-only' to read without saving.
+```
+
+> **Note:** Action releases are versioned independently from npm CLI releases. Set `timing-cache-save: 'never'` or `timing-cache: 'false'` if you prefer stateless runs.
+
 ## Playwright Integration
 
 `playwright.shard.config.ts` wraps your existing Playwright config with `shardConfig(base)`:
@@ -196,15 +212,25 @@ export default shardConfig(base);
 
 ## Next.js Integration
 
-Wrap your Next.js config export with `withShardBuild()` from `shardstack/next`:
+Guard `shardstack/next` behind `process.env.SHARDSTACK_BUILD_DIR` so production builds without `devDependencies` (and without `shardstack` installed) load your original config unchanged (`shardstack init` writes this automatically):
 
 ```ts
-import { withShardBuild } from 'shardstack/next';
+// next.config.ts (compiled to CommonJS by Next.js)
+import type { NextConfig } from 'next';
 
-export default withShardBuild(nextConfig);
+const nextConfig: NextConfig = { reactStrictMode: true };
+
+export default process.env.SHARDSTACK_BUILD_DIR
+  ? async (phase: string, ctx: unknown) => {
+      const pkg = 'shardstack/next';
+      const { withShardBuild } = await import(pkg);
+      const wrapped = withShardBuild(nextConfig);
+      return typeof wrapped === 'function' ? wrapped(phase, ctx) : wrapped;
+    }
+  : nextConfig;
 ```
 
-Outside of `shardstack run`, `withShardBuild()` is a no-op so `next dev` and `next build` behave normally. During a shard run, it sets a per-shard `distDir` and isolated TypeScript config so parallel builds never collide.
+For CommonJS (`next.config.cjs`), use `process.env.SHARDSTACK_BUILD_DIR ? require('shardstack/next').withShardBuild(nextConfig) : nextConfig`. For ESM (`next.config.mjs`), use the same async function with `await import('shardstack/next')`. Static top-level imports still work when `shardstack` is installed, though `shardstack doctor` warns that production builds without devDependencies may fail. Outside of `shardstack run`, the config is completely unchanged; during a shard run, each shard gets its own `distDir` and isolated TypeScript config.
 
 ## Custom Frameworks & Skipping Per-Shard Builds
 
@@ -251,6 +277,9 @@ export default defineConfig({
 | `seed` | `null` | Optional command run once per shard after database (and `migrate`) startup |
 | `ports` | `app: 3100, database: 24000 (supabase) / 33100 (mysql/mariadb), autoReplan: false` | Base ports, step (`ports.supabase` kept as alias), and optional automatic replanning for unpinned port groups |
 | `network.poolCapacity` | `null` | Optional known Docker bridge network pool size (otherwise reported as unknown unless exposed by Docker) |
+| `network.reuse` | `false` | Opt-in reusable per-slot, per-OS-user loopback-bound bridge networks (`shardstack-<owner>-<port>`) to avoid host IP address churn across runs; remove idle ones with `shardstack clean --networks` |
+| `network.subnetPool` | `null` | Optional explicit IPv4 CIDR pool (`{ base: '10.220.0.0/16', size: 24 }`) for ShardStack-created networks |
+| `supabase.auth` | `{ redirectMode: 'preserve', originMap: {}, adaptEmailTemplates: true }` | Redirect wildcard/origin fidelity (`'preserve'` or `'legacy'`), explicit origin mappings, and isolated email template/subject adaptation |
 | `shards.max` | `8` | Upper shard limit (bounded by machine capacity and known Docker network capacity in `doctor`) |
 | `shards.setupConcurrency` | `null` | Optional cap on concurrent shard setup phases (`1..32`, or `null` for unlimited) |
 | `shards.reserve.networks` | `2` | Docker bridge network headroom reserved when pool capacity is known |
@@ -291,6 +320,15 @@ export default defineConfig({
 
 ShardStack validates the rewrite before starting a database and edits only the shard copy. Missing `api` and `db` tables get shard-specific ports. An existing `auth` section gets a `site_url` if missing. TOML supports bare keys, ordinary tables, single-line strings, decimal numbers, booleans and arrays spanning multiple lines. Unsupported syntax such as inline tables or multiline strings stops the run. Use a supported subset or a single `config.jsonc` or `config.json` with a compatible CLI.
 
+- **Redirect fidelity (`supabase.auth.redirectMode`):** Defaults to `'preserve'`, keeping wildcard syntax (`*`, `**`, escapes), queries, fragments, empty lists and distinct unmapped local ports intact without appending `/**`. Use `supabase: { auth: { redirectMode: 'legacy' } }` if migrating consumers that depended on the old catch-all.
+- **Explicit origin mapping & email templates (`supabase.auth.originMap`, `adaptEmailTemplates`):** Prefer native Go template variables (`{{ .SiteURL }}`, `{{ .RedirectTo }}`) when possible. When templates or subjects compare against or link to fixed local origins, ShardStack rewrites configured origins in private copies under `<workdir>/supabase/.shardstack-templates/` (never modifying sources or writing through symlinks, and rejecting paths/symlinks escaping the project root). Use `originMap` (e.g. `{ 'http://127.0.0.1:3001': '{service.admin.url}' }`) for multi-origin apps.
+
+### Reusable shard networks & Docker 28+ isolated gateways
+
+- Set `network: { reuse: true }` (opt-in) to reuse idle, owner-scoped, loopback-bound bridge networks (`shardstack-<owner>-<port>`) across runs so host browsers (e.g. Chrome on Linux) do not drop connections from repeated bridge IP churn (`ERR_NETWORK_CHANGED`). Occupied networks or networks with mismatched ownership/binding are refused before provisioning. Teardown and plain `shardstack clean` keep reusable networks; run `npx shardstack clean --networks` to remove idle ones.
+- Air-gapped `--internal` networks automatically set `com.docker.network.bridge.gateway_mode_ipv4=isolated` on Docker 28+ (no host IP address added), falling back cleanly on older engines.
+- Use `network: { subnetPool: { base: '10.220.0.0/16', size: 24 } }` to allocate non-overlapping subnets explicitly when persistent networks exhaust Docker's default pool.
+
 ## Environment Variables & Multi-Layer Safety
 
 Available placeholders in `env`, `migrate`, `seed`, `app.build`, and `app.start`:
@@ -298,7 +336,7 @@ Available placeholders in `env`, `migrate`, `seed`, `app.build`, and `app.start`
 - Internal network & sidecars: `{network.internal}`, `{service.<name>.container}`, `{service.<name>.port}`, `{service.<name>.url}`
 - Test runners: defaults to `runner: { type: 'playwright' }`; also supports `{ type: 'node-test', dir, pattern, concurrency }` and `{ type: 'command', command, dir, pattern }` (with optional `app.start: null` for DB-only suites)
 - Supabase: `{supabase.url}`, `{supabase.dbUrl}`, `{supabase.anonKey}`, `{supabase.serviceRoleKey}`, `{supabase.publishableKey}`, `{supabase.secretKey}`, `{supabase.jwtSecret}`, `{supabase.mailUrl}`
-- Shard & app: `{app.url}`, `{app.port}`, `{port}`, `{buildDir}`, `{shard.index}`, `{shard.total}`, `{run.id}`
+- Shard, app & output paths: `{app.url}`, `{app.port}`, `{port}`, `{buildDir}`, `{shard.index}`, `{shard.total}`, `{run.id}`, `{run.dir}`, `{shard.dir}`, `{shard.outputDir}` (`.../shard-<n>/artifacts`, created before shard steps and also exported as `SHARDSTACK_RUN_DIR`, `SHARDSTACK_SHARD_DIR`, `SHARDSTACK_SHARD_OUTPUT_DIR`; dry checks resolve paths without creating directories; control files remain separate in `{shard.dir}`)
 
 ShardStack enforces multiple independent safety layers to prevent accidental connections to a live or developer database:
 1. **Local Docker engine verification:** Rejects non-local `DOCKER_HOST` and remote Docker contexts (`ssh://`, remote `tcp://`), and confirms the shard's `127.0.0.1:<port>` loopback endpoint speaks the MySQL/MariaDB protocol before running migrations or tests.
@@ -317,7 +355,7 @@ ShardStack enforces multiple independent safety layers to prevent accidental con
 | `shardstack run` | `--shards <n>`, `--files a,b`, `--scheduler independent\|exclusive\|shared`, `--wait-timeout <sec>`, `--dry-run` (plan only), `--cwd <dir>` |
 | `shardstack monitor` | Observe runs for the current OS user. Output options `--once`, `--json`, `--jsonl` |
 | `shardstack doctor` | Checks Node.js, Docker, provider tools/files, safety, Playwright, machine capacity, and leftovers |
-| `shardstack clean` | Removes leftover Docker stacks/containers, networks, volumes, build folders, and locks from interrupted runs across all providers |
+| `shardstack clean` | `--networks` (also remove idle reusable slot networks owned by this user); removes leftover Docker stacks/containers, networks, volumes, build folders, and locks from interrupted runs across all providers |
 | `shardstack init` | `--provider supabase\|mariadb\|mysql`, `--yes`, `--dry-run`, `--force`, `--no-next-wrap` |
 
 ### Live monitoring

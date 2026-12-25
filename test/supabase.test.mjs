@@ -40,8 +40,10 @@ test('config.toml is rewritten for the shard and nothing else changes', () => {
   assert.match(out, /\[db.pooler\]\nport = 24014/);
   assert.match(out, /# smtp_port = 54325/);
   assert.match(out, /site_url = "http:\/\/127.0.0.1:3101"/);
-  assert.match(out, /additional_redirect_urls = \["http:\/\/127.0.0.1:3101\/auth\/callback","https:\/\/example.com\/\*\*","http:\/\/127.0.0.1:3101\/\*\*"\]/);
+  assert.match(out, /additional_redirect_urls = \["http:\/\/127\.0\.0\.1:3101\/auth\/callback","https:\/\/example\.com\/\*\*"\]/);
   assert.doesNotMatch(out, /54321|54322/);
+  const legacyOut = shardConfigToml(TOML, shard, 'http://127.0.0.1:3101', { redirectMode: 'legacy' });
+  assert.match(legacyOut, /additional_redirect_urls = \["http:\/\/127\.0\.0\.1:3101\/auth\/callback","https:\/\/example\.com\/\*\*","http:\/\/127\.0\.0\.1:3101\/\*\*"\]/);
 });
 
 test('a missing project_id is added', () => {
@@ -63,8 +65,9 @@ test('full Supabase rewrite never falls back to default API or DB ports (#14)', 
   assert.throws(() => shardConfigText('config.toml', 'api = 42', shard, app));
 });
 
-test('redirect URLs keep foreign hosts', () => {
-  assert.deepEqual(redirectUrls(['https://a.example/x'], 'http://127.0.0.1:3101'), ['https://a.example/x', 'http://127.0.0.1:3101/**']);
+test('redirect URLs keep foreign hosts and omit catch-all in preserve mode (#32)', () => {
+  assert.deepEqual(redirectUrls(['https://a.example/x'], 'http://127.0.0.1:3101'), ['https://a.example/x']);
+  assert.deepEqual(redirectUrls(['https://a.example/x'], 'http://127.0.0.1:3101', { redirectMode: 'legacy' }), ['https://a.example/x', 'http://127.0.0.1:3101/**']);
 });
 
 test('status env output is parsed', () => {
@@ -102,7 +105,7 @@ test('config.jsonc is rewritten with comments, trailing commas and slashes in st
   assert.equal(out.studio.port, 24015);
   assert.equal(out.local_smtp.port, 24016);
   assert.equal(out.auth.site_url, 'http://127.0.0.1:3101');
-  assert.deepEqual(out.auth.additional_redirect_urls, ['https://example.com/a//b', 'http://127.0.0.1:3101/**']);
+  assert.deepEqual(out.auth.additional_redirect_urls, ['https://example.com/a//b']);
   assert.equal(stripJsonComments('{"a": "x // y"}'), '{"a": "x // y"}');
 });
 
