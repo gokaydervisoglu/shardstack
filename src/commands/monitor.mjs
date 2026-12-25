@@ -21,6 +21,12 @@ export function render(frame, { detail = 'all', width = Infinity } = {}) {
   if (stale && Object.values(stale).some(Boolean)) lines.push(`! Stale: ${stale.containers} containers, ${stale.networks} networks, ${stale.volumes} volumes. Check shardstack clean.`);
   for (const r of runs) {
     lines.push('', `${r.runId}  ${r.state}  ${duration(r.elapsedMs)}  PID ${r.pid}  ${r.provider ?? '-'}/${r.runner ?? '-'}  ${basename(r.root)}`);
+    if (r.scheduler?.state === 'waiting' && r.scheduler.reason) {
+      lines.push(`  ⏳ ${r.scheduler.mode}: ${r.scheduler.reason}`);
+    } else if (r.scheduler?.allocation) {
+      const a = r.scheduler.allocation;
+      lines.push(`  scheduler ${r.scheduler.mode}: ${a.shards} shards, ${a.cpuThreads} CPU, ${a.ramGiB} GiB RAM, ${a.networks} networks`);
+    }
     for (const c of r.portConflicts) lines.push(`! #${c.index} ${c.name ?? ''} ${c.port ?? ''} ${c.reason}`);
     const progress = r.shards.map(s => s.progress);
     if (progress.length && progress.every(p => p?.total > 0)) {

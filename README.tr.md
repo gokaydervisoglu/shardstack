@@ -245,10 +245,15 @@ export default defineConfig({
 | `app.readyPath` | `/` | Uygulama hazır olduğunda HTTP `< 500` dönen uç |
 | `database` | `{ provider: 'supabase', ... }` | Veritabanı sağlayıcı ayarı (`supabase`, `mariadb` veya `mysql`) |
 | `supabase` | `{ dir: 'supabase', ... }` | `database: { provider: 'supabase', ... }` için geriye dönük kısayol |
+| `preflight` | `null` | Herhangi bir shard veritabanı veya build başlamadan önce koşu başına bir kez çalışan komut (veya komut dizisi, örn. `npx tsc --noEmit`) |
 | `migrate` | `null` | Veritabanı ayağa kalktıktan sonra `seed` öncesi shard başına çalışan komut |
 | `seed` | `null` | Veritabanı (ve varsa `migrate`) sonrası shard başına çalışan komut |
-| `ports` | `app: 3100, database: 24000 (supabase) / 33100 (mysql/mariadb)` | Temel portlar ve adım (`ports.supabase` alias olarak korunur) |
-| `shards.max` | `8` | Maksimum shard sayısı (`doctor` makine kapasitesine göre sınırlar) |
+| `ports` | `app: 3100, database: 24000 (supabase) / 33100 (mysql/mariadb), autoReplan: false` | Temel portlar, adım (`ports.supabase` alias olarak korunur) ve sabitlenmemiş port grupları için isteğe bağlı otomatik yeniden planlama |
+| `network.poolCapacity` | `null` | İsteğe bağlı bilinen Docker bridge ağ havuzu kapasitesi (belirtilmezse ve Docker bildirmezse bilinmiyor olarak raporlanır) |
+| `shards.max` | `8` | Maksimum shard sayısı (`doctor` makine ve bilinen Docker ağ kapasitesine göre sınırlar) |
+| `shards.setupConcurrency` | `null` | Eşzamanlı shard setup aşamaları için isteğe bağlı üst sınır (`1..32` veya sınırsız için `null`) |
+| `shards.reserve.networks` | `2` | Ağ kapasitesi bilindiğinde ayrılan Docker bridge ağ payı (headroom) |
+| `scheduler` | `{ mode: 'independent', waitTimeoutSec: 600 }` | Aynı makinedeki eşzamanlı projeler arası koordinasyon (`independent`, `exclusive` veya `shared`) |
 | `env` | `{}` | Placeholder destekli shard bazlı environment değişkenleri |
 | `safety.allowHosts` | `127.0.0.1, localhost, ::1` | Shard env içindeki URL/DSN/host değerleri için izin verilen host'lar |
 | `safety.passEnv` / `forbidEnv` | `[]` | Üst shell'den geçirilecek / yasaklanacak değişken listeleri |
@@ -256,6 +261,14 @@ export default defineConfig({
 | `temperatureGuard.maxC` | `100` | Linux CPU sıcaklığı bu eşiğe ulaşırsa build bekletilir (`0` kapatır) |
 | `timeoutMin` | `60` | Toplam koşu zaman aşımı (dakika) |
 | `strictCleanup` | `true` | Veritabanı veya servis temizliği eksik kalırsa çıkış kodu 2 olur. `false` seçilirse uyarı verilir ve testlerin çıkış kodu korunur. |
+| `failFastSetup` | `true` | İlk kritik setup hatasından sonra bekleyen/çalışan kardeş shard setup'larını durdurur (normal test hataları devam eder) |
+
+### Portlar, Docker ağları, host koordinasyonu ve dayanıklılık
+
+- **Aktif port ön denetimi ve geçici aralık uyarıları:** `doctor` ve `run` herhangi bir DB veya build başlamadan önce aktif uygulama, veritabanı, Supabase (`exclude` ve kapalı servisleri dikkate alarak) ve yayınlanan sidecar portlarını denetler. Yalnızca veritabanı modunda (`app.start: null`) uygulama portu denetlenmez. İşletim sisteminden okunan geçici (ephemeral) veya ayrılmış port aralıklarıyla çakışma varsa evrensel bir Linux eşiği varsaymadan uyarı verilir. Config'de sabitlenen `ports.*` değerleri her zaman korunur; sabitlenmemiş varsayılan bloklar `ports.autoReplan: true` veya `scheduler.mode: 'shared'` ile otomatik yeniden planlanabilir. Uygulama hazırlık kontrolü dinleyici süreç sahipliğini de doğrular; böylece ön denetim sonrası başka bir sunucu portu alsa bile hazır sayılmaz.
+- **Docker ağ kapasitesi ve ön tahsis geri alma:** `doctor`, shard başına ağ talebini (0, 1 veya 2 bridge ağı — Supabase CLI ağları ve `network.internal` dahil), bilinen kısıtları (mevcut bridge ağları, aktif rezervasyonlar, `shards.reserve.networks` payı) ve bilinmeyen havuz kapasitesini ağ oluşturmadan ayrı ayrı raporlar. Otomatik planlar daraltma nedenini açıklar; açık `--shards` istekleri sessizce düşürülmez ve `isolateNetwork` sessizce kapatılmaz. DB başlamadan önce sahip olunan ağlar topluca ayrılır; havuz tükenirse yalnızca bu koşunun oluşturduğu ağlar geri alınır.
+- **Host koordinasyonu (`scheduler`):** Varsayılan `independent` (projeler arası engelleme yok). İsteğe bağlı `exclusive` (FIFO sırada sınırlı `waitTimeoutSec` beklemeli tek koşu) veya `shared` (CPU, RAM, Docker ağı ve portların atomik tahsisi; sabitlenmemiş portları aktif rezervasyonların etrafından otomatik yeniden planlar). Koordinasyon sınırı **işletim sistemi kullanıcısı**, **geçici dizin (`TMPDIR`)** ve **Docker motoru/context'i** (veya aynı kullanıcı altında açık `scheduler.scope`) ile belirlenir. `shardstack monitor` bekleme nedenini ve etkin tahsisi salt okunur gösterir.
+- **Yarışsız kilitler, ortak preflight ve iptal yayılımı:** Çıktı kilidi (`outDir`) `timings.json`, `summary.json`, `last-run.json` ve eski koşu temizliği bitene kadar tutulur; eski kilit devralma ve bırakma atomik olarak yapılır (PID yeniden kullanımı ve yarım yazılmış kayıtlar dahil). Paylaşılan `app.dir` için ayrı bir kanonik mutasyon kilidi kullanılır (farklı `outDir` kullanan koşuları korurken ayrı git worktree'leri birbirini engellemez). İsteğe bağlı `preflight` tüm veritabanı ve build'lerden önce bir kez çalışır; `failFastSetup` kritik setup hatalarında gereksiz kardeş kurulumları durdururken normal test hataları devam eder; `SIGINT`, `SIGTERM` ve zaman aşımları sağlayıcı süreçleri, hazırlık beklemeleri, build, test çalıştırıcıları ve GitHub Action üzerinden temizliği bozmadan yayılır.
 
 ### Test sonuçları ve temizlik
 
@@ -291,7 +304,7 @@ ShardStack, bir shard'ın canlı veya yerel geliştirme veritabanına yanlışl�
 
 | Komut | Seçenekler / Açıklama |
 | --- | --- |
-| `shardstack run` | `--shards <n>`, `--files a,b`, `--dry-run` (yalnızca plan), `--cwd <dir>` |
+| `shardstack run` | `--shards <n>`, `--files a,b`, `--scheduler independent\|exclusive\|shared`, `--wait-timeout <sec>`, `--dry-run` (yalnızca plan), `--cwd <dir>` |
 | `shardstack monitor` | Aynı kullanıcıya ait koşuları izler. Çıktı seçenekleri `--once`, `--json`, `--jsonl` |
 | `shardstack doctor` | Node.js, Docker, sağlayıcı araç/dosyaları, güvenlik, Playwright, makine kapasitesi ve artıkları kontrol eder |
 | `shardstack clean` | Yarım kalan koşulardan kalan tüm sağlayıcılara ait Docker stack/konteyner, ağ, volume, build klasörü ve kilitleri temizler |

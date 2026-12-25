@@ -64,7 +64,10 @@ export async function listeners() {
     for (const row of rows) {
       if (row.startsWith('p')) pid = Number(row.slice(1));
       if (row.startsWith('c')) docker = /docker|vpnkit|orb(stack)?|colima/i.test(row);
-      if (/^n(127\.0\.0\.1|\*):/.test(row)) ports.set(Number(row.split(':').pop()), { pid, docker });
+      if (/^n(127\.0\.0\.1|\*|\[::1?\]):/.test(row)) {
+        const port = Number(row.split(':').pop());
+        if (!ports.has(port) || row.startsWith('n127.0.0.1:')) ports.set(port, { pid, docker });
+      }
     }
     return ports;
   }
@@ -73,9 +76,12 @@ export async function listeners() {
   if (rows) {
     for (const row of rows) {
       const address = row.trim().split(/\s+/)[3];
-      if (/^(127\.0\.0\.1|0\.0\.0\.0|\*):/.test(address)) {
+      if (/^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::1?\]):/.test(address)) {
         const pid = Number(/pid=(\d+)/.exec(row)?.[1]) || null;
-        ports.set(Number(address.split(':').pop()), { pid, docker: /docker|rootlesskit|slirp4netns|podman/i.test(row) });
+        const port = Number(address.split(':').pop());
+        if (!ports.has(port) || address.startsWith('127.0.0.1:')) {
+          ports.set(port, { pid, docker: /docker|rootlesskit|slirp4netns|podman/i.test(row) });
+        }
       }
     }
     return ports;

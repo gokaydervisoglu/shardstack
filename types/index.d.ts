@@ -16,6 +16,19 @@ export interface NetworkConfig {
   internal?: boolean;
   /** DNS alias under which the shard's database container is reachable on the internal network. Default "db" */
   dbAlias?: string;
+  /** Optional known total bridge network pool size on this Docker engine (e.g. from default-address-pools). Default null (unknown) */
+  poolCapacity?: number | null;
+}
+
+export interface SchedulerConfig {
+  /** Host coordination mode across concurrent repositories: "independent" (default), "exclusive", or "shared". */
+  mode?: 'independent' | 'exclusive' | 'shared';
+  /** Maximum seconds to wait for host scheduler admission (0 fails immediately if unavailable). Default 600 */
+  waitTimeoutSec?: number;
+  /** Polling interval in milliseconds while waiting for admission (25..10000). Default 500 */
+  pollIntervalMs?: number;
+  /** Optional explicit coordination scope name under the current OS user. Default null (auto-scoped by OS user, tmpdir and Docker engine) */
+  scope?: string | null;
 }
 
 export interface SidecarReadyConfig {
@@ -155,6 +168,8 @@ export interface ShardstackConfig {
     /** The shard config "shardstack init" writes. Default: playwright.shard.config.* next to `config` */
     shardConfig?: string | null;
   };
+  /** Optional once-per-run invariant command(s) executed before starting any shard database or build (e.g. "npx tsc --noEmit"). Default null */
+  preflight?: string | string[] | null;
   /** Command run once per shard after its database is up and before `seed`, e.g. "npx prisma migrate deploy". */
   migrate?: string | null;
   /** Command run once per shard after its database (and optional `migrate`) is ready, e.g. "node scripts/seed-e2e.mjs". */
@@ -169,12 +184,18 @@ export interface ShardstackConfig {
     step?: number;
     /** Base loopback port for published sidecar services. Default 38000 */
     services?: number;
+    /** Automatically replan unpinned (default) port groups when occupied; pinned ports.* are always honored. Default false (enabled automatically in scheduler.mode "shared") */
+    autoReplan?: boolean;
   };
   shards?: {
     max?: number;
+    /** Optional cap on concurrent shard setup phases (DB/migrate/seed/build/app start). Default null (unlimited) */
+    setupConcurrency?: number | null;
     perShard?: { ramGiB?: number; cpuThreads?: number; diskGiB?: number };
-    reserve?: { ramGiB?: number; diskGiB?: number };
+    reserve?: { ramGiB?: number; diskGiB?: number; networks?: number };
   };
+  /** Optional host-level coordination across concurrent projects sharing one machine and Docker engine. */
+  scheduler?: SchedulerConfig;
   /** Variables every shard's app and tests get, with placeholders filled in for that shard. */
   env?: Record<string, string>;
   safety?: {
@@ -187,6 +208,8 @@ export interface ShardstackConfig {
   };
   /** Incomplete teardown invalidates the run by default. */
   strictCleanup?: boolean;
+  /** Stop queued/in-flight sibling shard setup after the first fatal setup error (ordinary test failures continue). Default true */
+  failFastSetup?: boolean;
   /** "reason": a skip needs a reason in test.skip(); "file": allowed skips are listed in shardstack.skips.json. */
   skips?: 'reason' | 'file';
   /** Wait before building while the CPU is at or above maxC °C (0 turns it off). Linux only. */
@@ -215,6 +238,14 @@ export interface MonitorSnapshot {
     state: string;
     provider: string | null;
     runner: string | null;
+    scheduler: {
+      mode: string | null;
+      state: string | null;
+      reason: string | null;
+      queuePosition: number | null;
+      heldBy: string[];
+      allocation: { shards: number; cpuThreads: number; ramGiB: number; networks: number } | null;
+    } | null;
     portConflicts: Array<{ index: number; name?: string; port?: number; reason: string }>;
     shards: MonitorShard[];
   }>;

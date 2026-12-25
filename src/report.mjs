@@ -51,7 +51,7 @@ export function testsOf(report) {
  * `support` are the projects (setup, teardown) that run in every shard; their tests are checked per
  * shard instead of against the plan.
  */
-export function evaluate({ planned, inventory, aborted, cleanupFailed = [], strictCleanup = true, support = [], runId, shards, skips, allowedSkips = {}, sourceStart, sourceEnd }) {
+export function evaluate({ planned, inventory, aborted, fatalError = null, cleanupFailed = [], strictCleanup = true, support = [], runId, shards, skips, allowedSkips = {}, sourceStart, sourceEnd }) {
   const problems = [];
   const failures = [];
   const warnings = [];
@@ -60,9 +60,19 @@ export function evaluate({ planned, inventory, aborted, cleanupFailed = [], stri
   const caseStatuses = new Map();
   const seen = new Map();
   const supportSet = new Set(support);
+  if (fatalError) {
+    problems.push({ code: fatalError.code || 'PREFLIGHT_FAILED', detail: fatalError.detail });
+  }
   for (const shard of shards) {
     if (shard.setupError) problems.push({ code: 'SHARD_SETUP_FAILED', shard: shard.index, detail: shard.setupError });
-    if (!shard.report) { if (!shard.setupError) problems.push({ code: 'SHARD_NO_REPORT', shard: shard.index }); continue; }
+    else if (shard.cancelled) {
+      problems.push({
+        code: 'SHARD_SETUP_CANCELLED',
+        shard: shard.index,
+        detail: shard.cancelledBy ? `cancelled after shard ${shard.cancelledBy} setup failed` : (shard.cancelReason || 'cancelled before setup completed'),
+      });
+    }
+    if (!shard.report) { if (!shard.setupError && !shard.cancelled && !fatalError) problems.push({ code: 'SHARD_NO_REPORT', shard: shard.index }); continue; }
     const meta = shard.report.config?.metadata?.shardstack;
     if (runId && (meta?.runId !== runId || meta?.shard !== shard.index)) {
       problems.push({ code: 'REPORT_MISMATCH', shard: shard.index, detail: `report belongs to run ${meta?.runId ?? '?'} shard ${meta?.shard ?? '?'}` });
@@ -137,7 +147,7 @@ export function evaluate({ planned, inventory, aborted, cleanupFailed = [], stri
   for (const key of seen.keys()) if (!plannedSet.has(key)) { counts.unplanned++; problems.push({ code: 'TEST_NOT_PLANNED', key }); }
   // Never report green if a shard's test runner exited non-zero without accounting for it via failures/problems.
   for (const shard of shards) {
-    if (shard.setupError) continue;
+    if (shard.setupError || shard.cancelled) continue;
     if (shard.exitCode !== null && shard.exitCode !== undefined && shard.exitCode !== 0) {
       const explained = failures.some((f) => f.shard === shard.index) || problems.some((p) => p.shard === shard.index);
       if (!explained) {
@@ -145,7 +155,11 @@ export function evaluate({ planned, inventory, aborted, cleanupFailed = [], stri
       }
     }
   }
-  if (sourceStart?.hash !== sourceEnd?.hash) problems.push({ code: 'SOURCE_CHANGED', detail: 'files changed while the run was going; the result does not describe one version of the code' });
+  if (sourceStart && sourceEnd && sourceStart.hash !== sourceEnd.hash) {
+    problems.push({ code: 'SOURCE_CHANGED', detail: 'files changed while the run was going; the result does not describe one version of the code' });
+  } else if ((sourceStart && !sourceEnd) || (!sourceStart && sourceEnd)) {
+    problems.push({ code: 'SOURCE_CHANGED', detail: 'files changed while the run was going; the result does not describe one version of the code' });
+  }
   for (const shard of cleanupFailed) {
     (strictCleanup ? problems : warnings).push({ code: 'CLEANUP_INCOMPLETE', shard,
       detail: `shard ${shard}: inspect remaining resources and run "npx shardstack clean" before reuse` });

@@ -3,9 +3,11 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { commandProblems, dotEnvProblems, dryPlaceholders, envProblems, fill, fillEnv, passEnvProblems, userPassEnvValues } from './env.mjs';
-import { autoShardCount, layoutShards } from './plan.mjs';
+import { evaluateDockerNetworkCheck, networksPerShard, probeDockerNetworkCapacity } from './networks.mjs';
+import { explainAutoShardCount, layoutShards } from './plan.mjs';
 import { availableMemoryGiB, cpuTemperatureC, cpuThreads, freeDiskGiB, freeWatchInstances, platform } from './platform.mjs';
 import { resolvePlaywrightPackage } from './playwright.mjs';
+import { formatRangeOverlapWarning, resolvePortPlan } from './ports.mjs';
 import { run } from './proc.mjs';
 import { getProvider } from './providers/index.mjs';
 import { MIN_SUPABASE_CLI, supabaseProvider } from './providers/supabase.mjs';
@@ -134,6 +136,7 @@ export function checkEnv(config, parentEnv = process.env) {
   try {
     filled = fillEnv(config.env, values);
     filledCommands = {
+      preflight: Array.isArray(config.preflight) ? config.preflight.join(' && ') : (config.preflight ?? null),
       migrate: config.migrate ? fill(config.migrate, values) : null,
       seed: config.seed ? fill(config.seed, values) : null,
       'app.build': config.app.build !== null ? fill(config.app.build, commandValues) : null,
@@ -172,18 +175,89 @@ export function checkEnv(config, parentEnv = process.env) {
   return pass('Shard env', `${Object.keys(filled).length} variables, all bound to shard ports`);
 }
 
-/** Machine capacity and the shard count `run` would pick. */
-export async function checkResources(config, dir) {
-  const probe = { cpuThreads: cpuThreads(), availableGiB: availableMemoryGiB(), freeGiB: freeDiskGiB(dir), freeWatches: await freeWatchInstances() };
-  const count = autoShardCount(probe, config.shards);
+/** Machine capacity (including optional read-only Docker network capacity) and the shard count `run` would pick. */
+export async function checkResources(config, dir, { env = null, docker = false, reservedNetworks = 0, networkCapacity = undefined } = {}) {
+  const perShardNets = networksPerShard(config);
+  const [freeWatches, netCap] = await Promise.all([
+    freeWatchInstances(),
+    networkCapacity !== undefined
+      ? Promise.resolve(networkCapacity)
+      : (docker && perShardNets.total > 0 ? probeDockerNetworkCapacity({ env, config, reservedNetworks }) : Promise.resolve(null)),
+  ]);
+  const probe = {
+    cpuThreads: cpuThreads(),
+    availableGiB: availableMemoryGiB(),
+    freeGiB: freeDiskGiB(dir),
+    freeWatches,
+    freeNetworks: netCap?.confidence === 'known' && netCap.available !== null ? netCap.available : Infinity,
+    networksPerShard: perShardNets.total,
+  };
+  const explanation = explainAutoShardCount(probe, config.shards);
+  const { count, limitingFactors } = explanation;
   const watches = Number.isFinite(probe.freeWatches) ? `, ${probe.freeWatches}${probe.freeWatches >= 64 ? '+' : ''} free file watches` : '';
-  const detail = `${probe.cpuThreads} CPU threads, ${probe.availableGiB} GiB memory free, ${probe.freeGiB} GiB disk free${watches} → ${count} shard${count === 1 ? '' : 's'}`;
+  const nets = netCap?.confidence === 'known' && netCap.available !== null ? `, ${netCap.available} free Docker networks` : '';
+  const reason = limitingFactors.length ? ` (limited by ${limitingFactors.join(', ')})` : '';
+  const detail = `${probe.cpuThreads} CPU threads, ${probe.availableGiB} GiB memory free, ${probe.freeGiB} GiB disk free${watches}${nets} → ${count} shard${count === 1 ? '' : 's'}${reason}`;
   const out = [count > 1 ? pass('Capacity', detail) : warn('Capacity', detail, 'close other programs or lower shards.perShard to run more shards')];
+  if (docker || networkCapacity !== undefined) {
+    out.push(evaluateDockerNetworkCheck(config, count, netCap));
+  }
   const temp = cpuTemperatureC();
   if (temp === null) out.push(pass('CPU temperature', config.temperatureGuard.maxC ? 'no sensor readable here; the guard is off' : 'guard is off'));
   else if (config.temperatureGuard.maxC && temp >= config.temperatureGuard.maxC) out.push(warn('CPU temperature', `${temp} °C, at or above the ${config.temperatureGuard.maxC} °C limit`, 'let the machine cool down'));
   else out.push(pass('CPU temperature', `${temp} °C`));
-  return { checks: out, probe, count };
+  return { checks: out, probe, count, explanation, networkCapacity: netCap };
+}
+
+/** Shared port preflight check for `doctor`: probes active ports and warns on ephemeral/reserved range overlap. */
+export async function checkPorts(config, provider, count, { reservedPorts = new Set(), checkFree, rangeProbe } = {}) {
+  const out = [];
+  const allowReplan = Boolean(config.ports?.autoReplan || config.scheduler?.mode === 'shared');
+  const resolved = await resolvePortPlan({
+    count,
+    runId: 'dryrun00',
+    config,
+    provider,
+    allowReplan,
+    reservedPorts,
+    ...(checkFree ? { checkFree } : {}),
+    ...(rangeProbe ? { rangeProbe } : {}),
+  });
+
+  if (!resolved.ok) {
+    const sample = resolved.conflicts.slice(0, 5).map((c) => `shard ${c.shard} ${c.name}:${c.port} (${c.reason})`).join('; ');
+    const more = resolved.conflicts.length > 5 ? ` and ${resolved.conflicts.length - 5} more` : '';
+    const hasPinned = resolved.conflicts.some((c) => c.pinned);
+    out.push(fail(
+      'Ports',
+      `${resolved.conflicts.length} active port conflict${resolved.conflicts.length === 1 ? '' : 's'}: ${sample}${more}`,
+      hasPinned ? 'stop the conflicting listener or change the pinned ports.* base' : 'stop the conflicting listener, change ports.*, or set ports.autoReplan: true',
+    ));
+  } else if (resolved.replanned.length) {
+    const moved = resolved.replanned.map((r) => `${r.group} ${r.from}→${r.to}`).join(', ');
+    out.push(warn(
+      'Ports',
+      `default ports occupied; automatic allocation would replan (${moved}) for ${count} shard${count === 1 ? '' : 's'}`,
+      'stop the conflicting listener or pin explicit ports.* if fixed ports are required',
+    ));
+  } else {
+    out.push(pass('Ports', `${resolved.entries.length} active port${resolved.entries.length === 1 ? '' : 's'} free for ${count} shard${count === 1 ? '' : 's'}`));
+  }
+
+  const overlapMsg = formatRangeOverlapWarning(resolved.overlaps);
+  if (overlapMsg) {
+    out.push(warn(
+      'Port ranges',
+      `${overlapMsg} (may collide with ephemeral outbound sockets under load)`,
+      'set ports.database / ports.services outside the host ephemeral port range if collisions occur',
+    ));
+  } else if (!resolved.overlaps.available) {
+    out.push(pass('Port ranges', 'host ephemeral range probe unavailable here; active ports checked directly'));
+  } else if (resolved.overlaps.ephemeralRange) {
+    const [lo, hi] = resolved.overlaps.ephemeralRange;
+    out.push(pass('Port ranges', `outside host ephemeral range ${lo}..${hi}`));
+  }
+  return out;
 }
 
 export const failed = (checks) => checks.filter((c) => c.level === 'fail');

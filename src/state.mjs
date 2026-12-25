@@ -1,11 +1,16 @@
-// What a run keeps on disk: the repository lock (one run per repository at a time), the machine-wide
-// list of live runs (so cleaning up never touches a run that is still going, in this repository or
-// another), recorded test durations, and the allowed-skips file.
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+// What a run keeps on disk: race-safe scoped locks (output publication and app-directory mutation),
+// the machine-wide list of live runs (so cleaning up never touches a run that is still going, in
+// this repository or another), recorded test durations, last-run publication, and allowed skips.
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isAlive } from './platform.mjs';
+import { isAlive, isProcessAlive, processStartTime } from './platform.mjs';
+
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+const sleepSync = (ms) => {
+  if (ms > 0) Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+};
 
 export const newRunId = () => {
   const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -16,35 +21,269 @@ export const readJson = (file, fallback) => {
   try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; }
 };
 
-/** Writes JSON through a temporary file with owner-only permissions, so a reader never sees half a file. */
+/** Writes JSON through a unique temporary file with owner-only permissions, so a reader never sees half a file. */
 export function writeJson(file, value, { dirMode } = {}) {
   mkdirSync(path.dirname(file), dirMode ? { recursive: true, mode: dirMode } : { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, file);
 }
 
 export class LockedError extends Error {}
 
+const isLockExistsError = (error) =>
+  error && (error.code === 'EEXIST' || error.code === 'ENOTEMPTY' || error.code === 'EPERM' || error.code === 'EACCES');
+
+function readOwnerWithGrace(file, graceMs, existsCheck) {
+  let held = readJson(file, null);
+  if (held) return held;
+  const step = Math.min(25, Math.max(5, Math.floor(graceMs / 4)));
+  const deadline = Date.now() + graceMs;
+  while (!held && Date.now() < deadline) {
+    if (existsCheck && !existsCheck()) return null;
+    sleepSync(step);
+    held = readJson(file, null);
+  }
+  return held;
+}
+
+function isRecordAlive(record, probe) {
+  if (!record || !Number.isInteger(record.pid) || record.pid <= 0) return false;
+  return isProcessAlive(record.pid, record.processStart ?? null, probe);
+}
+
 /**
- * Takes the repository lock. A lock whose process is gone is taken over.
- * @returns {() => void} release
+ * Atomically removes `lockDir` only if its owner token still matches `expectedToken` (or remains
+ * corrupt when `expectedToken === 'corrupt'`). Uses an exclusive reap marker inside `lockDir`
+ * plus a post-creation token re-check so two contenders racing on a stale lock (or a concurrent
+ * late release) can never delete a successor's newly acquired lock.
  */
-export function acquireLock(outDir, runId) {
-  mkdirSync(outDir, { recursive: true });
-  const file = path.join(outDir, 'lock.json');
-  for (let attempt = 0; attempt < 2; attempt++) {
+function reapDirIfMatching(lockDir, expectedToken, myToken) {
+  const ownerFile = path.join(lockDir, 'owner.json');
+  const reapPath = path.join(lockDir, `reap-${expectedToken}`);
+  try {
+    writeFileSync(reapPath, myToken, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code === 'EEXIST' || error.code === 'ENOENT' || error.code === 'ENOTDIR') return false;
+    throw error;
+  }
+  const current = readJson(ownerFile, null);
+  const stillMatches = expectedToken === 'corrupt' ? !current : current?.token === expectedToken;
+  if (!stillMatches) {
+    // A successor already installed a new lockDir before our reap marker was created.
     try {
-      writeFileSync(file, JSON.stringify({ pid: process.pid, runId, startedAt: new Date().toISOString() }), { flag: 'wx', mode: 0o600 });
-      return () => { if (readJson(file, {}).runId === runId) rmSync(file, { force: true }); };
+      if (readFileSync(reapPath, 'utf8') === myToken) rmSync(reapPath, { force: true });
+    } catch { /* already gone */ }
+    return false;
+  }
+  const graveyard = `${lockDir}.reaped.${process.pid}.${myToken}`;
+  try {
+    renameSync(lockDir, graveyard);
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  rmSync(graveyard, { recursive: true, force: true });
+  return true;
+}
+
+/**
+ * Acquires a race-safe atomic directory lock at `lockDir`.
+ * Populates `owner.json` inside a private staging directory BEFORE renaming into `lockDir`, so no
+ * observer ever sees an empty or half-written lock. Stale takeover and release both verify token
+ * ownership atomically via `reap-<token>`.
+ *
+ * Returns a callable release function with `.token`, `.record`, `.isOwned()`, `.lockDir`, `.legacyFile`.
+ */
+export function acquireDirLock(lockDir, meta = {}, {
+  label = 'lock',
+  dirMode,
+  legacyFile = null,
+  partialGraceMs = 150,
+  maxAttempts = 32,
+  probe = {},
+} = {}) {
+  const parent = path.dirname(lockDir);
+  mkdirSync(parent, dirMode ? { recursive: true, mode: dirMode } : { recursive: true });
+  const token = randomBytes(16).toString('hex');
+  const startId = probe.processStartTime ? probe.processStartTime(process.pid) : processStartTime(process.pid);
+  const record = {
+    version: 2,
+    token,
+    pid: process.pid,
+    processStart: startId,
+    startedAt: new Date().toISOString(),
+    ...meta,
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const tmpDir = `${lockDir}.tmp.${process.pid}.${token}.${attempt}`;
+    mkdirSync(tmpDir, { mode: 0o700 });
+    writeFileSync(path.join(tmpDir, 'owner.json'), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+
+    let acquired = false;
+    try {
+      renameSync(tmpDir, lockDir);
+      acquired = true;
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      const held = readJson(file, null);
-      if (held && isAlive(held.pid)) throw new LockedError(`another shardstack run (${held.runId}, pid ${held.pid}) is using this repository since ${held.startedAt}`);
-      rmSync(file, { force: true });
+      rmSync(tmpDir, { recursive: true, force: true });
+      if (!isLockExistsError(error)) throw error;
+    }
+
+    if (acquired) {
+      const releaseSelf = () => {
+        if (legacyFile) {
+          const curLegacy = readJson(legacyFile, null);
+          if (curLegacy?.token === token || (!curLegacy?.token && meta.runId && curLegacy?.runId === meta.runId)) {
+            rmSync(legacyFile, { force: true });
+          }
+        }
+        reapDirIfMatching(lockDir, token, token);
+      };
+
+      // Honour any live legacy lock.json left by an older ShardStack process or external writer.
+      if (legacyFile && existsSync(legacyFile)) {
+        const legacyHeld = readOwnerWithGrace(legacyFile, partialGraceMs, () => existsSync(legacyFile));
+        if (legacyHeld && isRecordAlive(legacyHeld, probe)) {
+          reapDirIfMatching(lockDir, token, token);
+          throw new LockedError(
+            `another shardstack run (${legacyHeld.runId ?? 'unknown'}, pid ${legacyHeld.pid}) is using this ${label} since ${legacyHeld.startedAt ?? 'unknown'}`,
+          );
+        }
+      }
+      if (legacyFile) {
+        try {
+          writeJson(legacyFile, record);
+        } catch (error) {
+          reapDirIfMatching(lockDir, token, token);
+          throw error;
+        }
+      }
+
+      let released = false;
+      const isOwned = () => {
+        if (released) return false;
+        const cur = readJson(path.join(lockDir, 'owner.json'), null);
+        if (cur?.token !== token) return false;
+        if (legacyFile && existsSync(legacyFile)) {
+          const leg = readJson(legacyFile, null);
+          if (leg?.token && leg.token !== token) return false;
+        }
+        return true;
+      };
+      const release = () => {
+        if (released) return;
+        released = true;
+        releaseSelf();
+      };
+      release.token = token;
+      release.record = record;
+      release.lockDir = lockDir;
+      release.legacyFile = legacyFile;
+      release.isOwned = isOwned;
+      return release;
+    }
+
+    // Existing lockDir prevented rename; inspect owner (waiting briefly for any partial record).
+    const ownerFile = path.join(lockDir, 'owner.json');
+    const held = readOwnerWithGrace(ownerFile, partialGraceMs, () => existsSync(lockDir));
+    if (!existsSync(lockDir)) continue;
+    if (held && isRecordAlive(held, probe)) {
+      throw new LockedError(
+        `another shardstack run (${held.runId ?? 'unknown'}, pid ${held.pid}) is using this ${label} since ${held.startedAt ?? 'unknown'}`,
+      );
+    }
+    const staleToken = typeof held?.token === 'string' && /^[a-f0-9]{8,64}$/i.test(held.token) ? held.token : 'corrupt';
+    const reaped = reapDirIfMatching(lockDir, staleToken, token);
+    if (!reaped) sleepSync(5);
+  }
+
+  throw new LockedError(`could not take the ${label} lock`);
+}
+
+/**
+ * Takes the output-publication lock for `outDir`. Stale locks (dead process, reused PID, or
+ * persistently corrupt records) are taken over atomically without risking a successor's lock.
+ * @returns {(() => void) & { token: string, record: any, lockDir: string, legacyFile: string, isOwned: () => boolean }}
+ */
+export function acquireLock(outDir, runId, options = {}) {
+  return acquireDirLock(path.join(outDir, 'lock.d'), { runId, scope: 'output' }, {
+    label: 'repository',
+    legacyFile: path.join(outDir, 'lock.json'),
+    ...options,
+  });
+}
+
+/** Canonical path used to key shared app-directory locks across distinct outDirs while isolating worktrees. */
+export function canonicalPath(dir) {
+  try { return realpathSync(dir); } catch { return path.resolve(dir); }
+}
+
+/**
+ * Takes the app-directory mutation lock (protects `.shardstack-build` and `next-env.d.ts` when
+ * different outDirs point at the same app directory, while distinct worktrees never block each other).
+ */
+export function acquireAppLock(appDir, runId, options = {}) {
+  const canonical = canonicalPath(appDir);
+  const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
+  const locksDir = options.locksDir ?? path.join(registryDir(), 'locks');
+  return acquireDirLock(path.join(locksDir, `app-${hash}.lock.d`), { runId, scope: 'app', appDir: canonical }, {
+    label: `app directory (${canonical})`,
+    dirMode: 0o700,
+    ...options,
+  });
+}
+
+/**
+ * Race-safe stale lock cleanup for `shardstack clean`. Never deletes a live or newly acquired lock.
+ * @returns {{ removed: boolean, live: boolean }}
+ */
+export function cleanStaleLock(outDir, options = {}) {
+  const probe = options.probe ?? {};
+  const partialGraceMs = options.partialGraceMs ?? 150;
+  const lockDir = path.join(outDir, 'lock.d');
+  const legacyFile = path.join(outDir, 'lock.json');
+  const myToken = randomBytes(16).toString('hex');
+
+  if (existsSync(lockDir)) {
+    const held = readOwnerWithGrace(path.join(lockDir, 'owner.json'), partialGraceMs, () => existsSync(lockDir));
+    if (!existsSync(lockDir)) return { removed: false, live: false };
+    if (held && isRecordAlive(held, probe)) return { removed: false, live: true };
+    const staleToken = typeof held?.token === 'string' && /^[a-f0-9]{8,64}$/i.test(held.token) ? held.token : 'corrupt';
+    const reaped = reapDirIfMatching(lockDir, staleToken, myToken);
+    if (reaped && existsSync(legacyFile)) {
+      const leg = readJson(legacyFile, null);
+      if (!leg || (held?.token && leg.token === held.token) || (!held?.token && !isRecordAlive(leg, probe))) {
+        rmSync(legacyFile, { force: true });
+      }
+    }
+    return { removed: reaped, live: false };
+  }
+
+  if (existsSync(legacyFile)) {
+    // Acquire lock.d momentarily so checking & removing legacy lock.json cannot race with acquireLock().
+    let release;
+    try {
+      release = acquireDirLock(lockDir, { runId: 'clean000', scope: 'clean' }, {
+        label: 'repository',
+        partialGraceMs,
+        probe,
+      });
+    } catch (error) {
+      if (error instanceof LockedError) return { removed: false, live: true };
+      throw error;
+    }
+    try {
+      const held = readOwnerWithGrace(legacyFile, partialGraceMs, () => existsSync(legacyFile));
+      if (held && isRecordAlive(held, probe)) return { removed: false, live: true };
+      rmSync(legacyFile, { force: true });
+      return { removed: true, live: false };
+    } finally {
+      release();
     }
   }
-  throw new LockedError('could not take the repository lock');
+
+  return { removed: false, live: false };
 }
 
 /** Stable owner identity for the current OS account (used to scope run registry and Docker labels). */
@@ -59,7 +298,16 @@ export const registryDir = () => path.join(os.tmpdir(), `shardstack-runs-${owner
 
 export function registerRun(runId, root, runDir) {
   const file = path.join(registryDir(), `${runId}.json`);
-  writeJson(file, { runId, pid: process.pid, owner: ownerId(), root, runDir, startedAt: new Date().toISOString() }, { dirMode: 0o700 });
+  const startId = processStartTime(process.pid);
+  writeJson(file, {
+    runId,
+    pid: process.pid,
+    processStart: startId,
+    owner: ownerId(),
+    root,
+    runDir,
+    startedAt: new Date().toISOString(),
+  }, { dirMode: 0o700 });
   return () => rmSync(file, { force: true });
 }
 
@@ -73,7 +321,7 @@ export function listRegisteredRuns() {
     if (!name.endsWith('.json')) continue;
     const entry = readJson(path.join(dir, name), null);
     if (entry && name === `${entry.runId}.json` && typeof entry.root === 'string' && Number.isInteger(entry.pid)) {
-      entries.push({ ...entry, alive: isAlive(entry.pid) });
+      entries.push({ ...entry, alive: isProcessAlive(entry.pid, entry.processStart ?? null) });
     }
   }
   return entries;
@@ -92,7 +340,7 @@ export function liveRunIds() {
   const live = new Set();
   for (const name of names.filter((n) => n.endsWith('.json'))) {
     const entry = readJson(path.join(dir, name), null);
-    if (entry && isAlive(entry.pid)) live.add(entry.runId);
+    if (entry && isProcessAlive(entry.pid, entry.processStart ?? null)) live.add(entry.runId);
     else if (entry) rmSync(path.join(dir, name), { force: true });
   }
   return live;
@@ -101,12 +349,37 @@ export function liveRunIds() {
 export const timingsFile = (outDir) => path.join(outDir, 'timings.json');
 export const readTimings = (outDir) => readJson(timingsFile(outDir), {});
 
-/** Keeps the durations of tests that still exist; new measurements replace old ones. */
-export function saveTimings(outDir, measured, existingKeys) {
+/**
+ * Keeps the durations of tests that still exist; new measurements replace old ones.
+ * When `lock` is provided, refuses to write if lock ownership was lost (prevents late-writer clobbering).
+ */
+export function saveTimings(outDir, measured, existingKeys, { lock } = {}) {
+  if (lock && typeof lock.isOwned === 'function' && !lock.isOwned()) return null;
   const keep = new Set(existingKeys);
   const merged = Object.fromEntries(Object.entries({ ...readTimings(outDir), ...measured }).filter(([key]) => keep.has(key)).sort(([a], [b]) => (a < b ? -1 : 1)));
+  if (lock && typeof lock.isOwned === 'function' && !lock.isOwned()) return null;
   writeJson(timingsFile(outDir), merged);
   return merged;
+}
+
+/**
+ * Publishes `last-run.json` safely: verifies lock ownership (when provided) and refuses to overwrite
+ * a newer publication from a successor run.
+ * @returns {boolean} true when published, false when skipped due to lost ownership or newer result
+ */
+export function publishLastRun(outDir, summary, { lock, now = Date.now() } = {}) {
+  if (lock && typeof lock.isOwned === 'function' && !lock.isOwned()) return false;
+  const file = path.join(outDir, 'last-run.json');
+  const existing = readJson(file, null);
+  const publishedAtMs = Number.isFinite(summary.publishedAtMs) ? summary.publishedAtMs : now;
+  const existingMs = Number.isFinite(existing?.publishedAtMs)
+    ? existing.publishedAtMs
+    : (existing?.startedAt && Number.isFinite(Date.parse(existing.startedAt)) ? Date.parse(existing.startedAt) + (existing.durationMs ?? 0) : -Infinity);
+  if (existing && existing.runId !== summary.runId && existingMs > publishedAtMs) return false;
+  const payload = { ...summary, publishedAtMs };
+  if (lock && typeof lock.isOwned === 'function' && !lock.isOwned()) return false;
+  writeJson(file, payload);
+  return true;
 }
 
 export const SKIPS_FILE = 'shardstack.skips.json';
@@ -122,3 +395,5 @@ export function readSkips(root) {
   }
   return value;
 }
+
+export { isAlive };

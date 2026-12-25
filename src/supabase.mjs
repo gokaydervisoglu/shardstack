@@ -296,27 +296,57 @@ const tail = (text, n = 15) => String(text).trim().split('\n').slice(-n).join('\
 
 /**
  * Starts a shard's stack. With `isolateNetwork` the shard gets its own Docker network that publishes
- * ports on 127.0.0.1 only.
+ * ports on 127.0.0.1 only. Honors `signal` / `isAborted` so cancellation stops provisioning promptly.
  */
-export async function startStack(shard, { root, workdir, exclude, isolateNetwork, env }) {
+export async function startStack(shard, { root, workdir, exclude, isolateNetwork, env, signal = null, isAborted = null, preallocatedNetworks = null }) {
   if (!OWN_PROJECT_ID.test(shard.projectId)) throw new Error(`refusing to start a stack with a foreign project id: ${shard.projectId}`);
-  const claim = claimStack(shard.projectId);
-  claims.set(shard, claim);
+  if (signal?.aborted || isAborted?.()) throw new Error('run stopped');
+  if (!claims.has(shard)) {
+    const claim = claimStack(shard.projectId);
+    claims.set(shard, claim);
+  }
   const args = ['start', '--workdir', workdir];
   if (isolateNetwork) {
-    docker(['network', 'create', '--driver', 'bridge', '--opt', `${BINDING_OPTION}=127.0.0.1`, '--label', `${NETWORK_LABEL}=${root}`, '--label', `${PROVIDER_LABEL}=supabase`, networkOf(shard)]);
-    args.push('--network-id', networkOf(shard));
+    const netName = networkOf(shard);
+    if (!preallocatedNetworks?.has(netName)) {
+      const created = await run('docker', [
+        'network', 'create', '--driver', 'bridge',
+        '--opt', `${BINDING_OPTION}=127.0.0.1`,
+        '--label', `${NETWORK_LABEL}=${root}`,
+        '--label', `${PROVIDER_LABEL}=supabase`,
+        netName,
+      ], { env, timeoutMs: 20000, signal });
+      if (created.aborted || signal?.aborted || isAborted?.()) throw new Error('run stopped');
+      if (created.code !== 0) throw new Error(`docker network create (${netName}) failed: ${tail(created.err || created.out, 5)}`);
+    }
+    args.push('--network-id', netName);
   }
   if (exclude.length) args.push('--exclude', exclude.join(','));
-  const r = await run('supabase', args, { cwd: workdir, env });
+  const r = await run('supabase', args, { cwd: workdir, env, signal });
+  if (r.aborted || signal?.aborted || isAborted?.()) throw new Error('run stopped');
   if (r.code !== 0) throw new Error(`supabase start failed: ${tail(r.err || r.out) || `exit ${r.code}`}`);
 }
 
-const networkOf = (shard) => `${shard.projectId}_net`;
+export const networkOf = (shard) => `${shard.projectId}_net`;
+
+/** Records a pre-created ownership claim on `shard` (used by network preallocation before stack start). */
+export function attachStackClaim(shard, claimFile) {
+  claims.set(shard, claimFile);
+}
+
+/** Releases an ownership claim for a stack whose preallocated network was rolled back before start. */
+export function discardStackClaim(shard) {
+  const claim = claims.get(shard);
+  if (!claim) return;
+  try { rmSync(claim, { force: true }); } catch { /* best-effort */ }
+  claims.delete(shard);
+}
 
 /** URLs and keys of a running shard stack, read from `supabase status`. */
-export async function stackCredentials(shard, { workdir, env }) {
-  const r = await run('supabase', ['status', '--workdir', workdir, '-o', 'env'], { cwd: workdir, env });
+export async function stackCredentials(shard, { workdir, env, signal = null, isAborted = null }) {
+  if (signal?.aborted || isAborted?.()) throw new Error('run stopped');
+  const r = await run('supabase', ['status', '--workdir', workdir, '-o', 'env'], { cwd: workdir, env, signal });
+  if (r.aborted || signal?.aborted || isAborted?.()) throw new Error('run stopped');
   if (r.code !== 0) throw new Error(`supabase status failed for shard ${shard.index}:\n${tail(r.err)}`);
   const v = parseStatusEnv(r.out);
   const url = v.API_URL ?? `http://127.0.0.1:${shard.supabase.api}`;
@@ -353,8 +383,11 @@ export async function removeStack(shard, { workdir, env }) {
   }
   // `supabase stop` is the polite way; the label-based removal below is what makes sure, so a failed
   // stop (a stack that never came up, a config the CLI rejects) is not a problem by itself.
+  // Teardown runs with its own bounded timeout and never consumes the run's abort signal.
   const problems = [];
-  await run('supabase', ['stop', '--workdir', workdir, '--no-backup'], { cwd: workdir, env });
+  if (existsSync(workdir)) {
+    await run('supabase', ['stop', '--workdir', workdir, '--no-backup'], { cwd: workdir, env, timeoutMs: 60000 });
+  }
   try {
     const ids = docker(['ps', '-aq', '--filter', `label=${PROJECT_LABEL}=${shard.projectId}`]).split(/\s+/).filter(Boolean);
     if (ids.length) docker(['rm', '-f', ...ids]);

@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { redactSecrets } from '../env.mjs';
 import { OWN_PROJECT_ID, runIdOfProject } from '../plan.mjs';
-import { checkPortFree, verifyMysqlHostEndpoint } from '../platform.mjs';
+import { abortableSleep, checkPortFree, verifyMysqlHostEndpoint } from '../platform.mjs';
 import { run } from '../proc.mjs';
 import { ownerId } from '../state.mjs';
 
@@ -172,8 +172,10 @@ export function verifyContainerBinding(inspectObj, shard, { owner = ownerId(), r
   }
 }
 
-async function verifyStartedContainer(shard, env) {
-  const inspected = await run('docker', ['inspect', containerOf(shard)], { env, timeoutMs: 10000 });
+async function verifyStartedContainer(shard, env, signal = null) {
+  if (signal?.aborted) throw new Error('run stopped');
+  const inspected = await run('docker', ['inspect', containerOf(shard)], { env, timeoutMs: 10000, signal });
+  if (inspected.aborted || signal?.aborted) throw new Error('run stopped');
   if (inspected.code !== 0) throw new Error(`docker inspect failed for ${containerOf(shard)}: ${tail(inspected.err || inspected.out, 5)}`);
   let list;
   try { list = JSON.parse(inspected.out); } catch { throw new Error(`invalid docker inspect JSON for ${containerOf(shard)}`); }
@@ -195,15 +197,16 @@ function cleanupShardDocker(shard, owner = ownerId()) {
   if (nets.length) dockerSync(['network', 'rm', ...nets]);
 }
 
-async function waitForReady(dialect, shard, { timeoutSec, env, isAborted, secrets = [] }) {
+async function waitForReady(dialect, shard, { timeoutSec, env, isAborted, signal = null, secrets = [] }) {
   const name = containerOf(shard);
   const cmd = readinessCommand(dialect);
   const deadline = Date.now() + timeoutSec * 1000;
   let lastError = 'container did not become ready';
 
   while (Date.now() < deadline) {
-    if (isAborted?.()) throw new Error('run stopped');
-    const inspect = await run('docker', ['inspect', '--format', '{{.State.Running}} {{.State.ExitCode}}', name], { env, timeoutMs: 10000 });
+    if (signal?.aborted || isAborted?.()) throw new Error('run stopped');
+    const inspect = await run('docker', ['inspect', '--format', '{{.State.Running}} {{.State.ExitCode}}', name], { env, timeoutMs: 10000, signal });
+    if (inspect.aborted || signal?.aborted || isAborted?.()) throw new Error('run stopped');
     if (inspect.code !== 0) throw new Error(`${dialect} container ${name} disappeared while starting`);
     const [running, exitCode] = inspect.out.trim().split(/\s+/);
     if (running !== 'true') {
@@ -211,15 +214,16 @@ async function waitForReady(dialect, shard, { timeoutSec, env, isAborted, secret
       throw new Error(`${dialect} container exited (code ${exitCode}) before becoming ready:\n${redactSecrets(tail(logs.err || logs.out, 20), secrets)}`);
     }
 
-    const probe = await run('docker', ['exec', name, ...cmd], { env, timeoutMs: 10000 });
+    const probe = await run('docker', ['exec', name, ...cmd], { env, timeoutMs: 10000, signal });
+    if (probe.aborted || signal?.aborted || isAborted?.()) throw new Error('run stopped');
     if (probe.code === 0) {
       // Confirm the host loopback endpoint itself speaks the MySQL/MariaDB wire protocol
       // (proves the Docker engine is local to this host network namespace).
-      await verifyMysqlHostEndpoint(shard.db.port, '127.0.0.1', 5000);
+      await verifyMysqlHostEndpoint(shard.db.port, '127.0.0.1', 5000, signal);
       return;
     }
     lastError = redactSecrets(tail(probe.err || probe.out, 3), secrets) || `readiness probe exit ${probe.code}`;
-    await new Promise((r) => setTimeout(r, 500));
+    if (!(await abortableSleep(500, signal))) throw new Error('run stopped');
   }
 
   const logs = await run('docker', ['logs', '--tail', '25', name], { env, timeoutMs: 10000 });
@@ -417,10 +421,13 @@ export function createMysqlProvider(dialect) {
       activeCredentials.set(shard.projectId, generateCredentials(shard, config.database));
     },
 
-    async start(shard, { config, env, isAborted }) {
+    async start(shard, { config, env, isAborted, signal = null, preallocatedNetworks = null }) {
+      const checkAbort = () => { if (signal?.aborted || isAborted?.()) throw new Error('run stopped'); };
+      checkAbort();
       const creds = activeCredentials.get(shard.projectId);
       if (!creds) throw new Error(`missing prepared credentials for shard ${shard.index}`);
       await checkPortFree(shard.db.port, '127.0.0.1');
+      checkAbort();
 
       const canonicalInitDir = config.paths.initDir ? realpathSync(config.paths.initDir) : null;
       const owner = ownerId();
@@ -431,7 +438,7 @@ export function createMysqlProvider(dialect) {
       });
 
       try {
-        if (config.database.isolateNetwork) {
+        if (config.database.isolateNetwork && !preallocatedNetworks?.has(spec.networkName)) {
           const net = await run('docker', [
             'network', 'create', '--driver', 'bridge',
             '--opt', `${BINDING_OPTION}=127.0.0.1`,
@@ -441,18 +448,22 @@ export function createMysqlProvider(dialect) {
             '--label', `${PROVIDER_LABEL}=${dialect}`,
             '--label', `${ROOT_LABEL}=${config.root}`,
             spec.networkName,
-          ], { env, timeoutMs: 20000 });
+          ], { env, timeoutMs: 20000, signal });
+          if (net.aborted) throw new Error('run stopped');
           if (net.code !== 0) throw new Error(`docker network create failed: ${tail(net.err || net.out, 5)}`);
         }
 
-        const started = await run('docker', spec.args, { env: { ...env, ...spec.secretEnv }, timeoutMs: 5 * 60000 });
+        checkAbort();
+        const started = await run('docker', spec.args, { env: { ...env, ...spec.secretEnv }, timeoutMs: 5 * 60000, signal });
+        if (started.aborted) throw new Error('run stopped');
         if (started.code !== 0) throw new Error(`docker run (${config.database.image}) failed: ${tail(started.err || started.out, 10)}`);
 
-        await verifyStartedContainer(shard, env);
+        await verifyStartedContainer(shard, env, signal);
         await waitForReady(dialect, shard, {
           timeoutSec: config.database.readyTimeoutSec,
           env,
           isAborted,
+          signal,
           secrets: [creds.password, creds.rootPassword],
         });
       } catch (error) {
