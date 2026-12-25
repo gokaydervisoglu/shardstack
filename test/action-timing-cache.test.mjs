@@ -65,15 +65,19 @@ test('cold -> warm -> changed-suite cycle restores verified timings before plann
   const runAction = (extraEnv) => {
     const outFile = path.join(cwd, `gh-out-${extraEnv.MOCK_RUN_ID}`);
     const sumFile = path.join(cwd, `gh-sum-${extraEnv.MOCK_RUN_ID}`);
+    const baseEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !/^(GITHUB_|INPUT_|SHARDSTACK_TIMING_CACHE_)/.test(key)),
+    );
     const res = spawnSync(process.execPath, [ACTION], {
       cwd,
       encoding: 'utf8',
       env: {
-        ...process.env,
+        ...baseEnv,
         INPUT_OUT_DIR: outName,
         INPUT_TIMING_CACHE: 'true',
         INPUT_TIMING_CACHE_DIR: cacheDir,
         INPUT_TIMING_CACHE_PROFILE: 'linux-x64-c4',
+        GITHUB_EVENT_NAME: 'push',
         GITHUB_REPOSITORY: 'org/repo',
         GITHUB_REF_NAME: 'main',
         GITHUB_OUTPUT: outFile,
