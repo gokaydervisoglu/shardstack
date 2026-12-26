@@ -352,11 +352,36 @@ ShardStack, bir shard'ın canlı veya yerel geliştirme veritabanına yanlışl�
 
 | Komut | Seçenekler / Açıklama |
 | --- | --- |
-| `shardstack run` | `--shards <n>`, `--files a,b`, `--scheduler independent\|exclusive\|shared`, `--wait-timeout <sec>`, `--dry-run` (yalnızca plan), `--cwd <dir>` |
+| `shardstack run` | `--shards <n>`, `--files a,b`, `--workers <file>`, `--scheduler independent\|exclusive\|shared`, `--wait-timeout <sec>`, `--dry-run` (yalnızca plan), `--cwd <dir>` |
 | `shardstack monitor` | Aynı kullanıcıya ait koşuları izler. Çıktı seçenekleri `--once`, `--json`, `--jsonl` |
 | `shardstack doctor` | Node.js, Docker, sağlayıcı araç/dosyaları, güvenlik, Playwright, makine kapasitesi ve artıkları kontrol eder |
 | `shardstack clean` | `--networks` (bu kullanıcıya ait boşta kalan yeniden kullanılabilir slot ağlarını da siler); yarım kalan koşulardan kalan tüm sağlayıcılara ait Docker stack/konteyner, ağ, volume, build klasörü ve kilitleri temizler |
 | `shardstack init` | `--provider supabase\|mariadb\|mysql`, `--yes`, `--dry-run`, `--force`, `--no-next-wrap` |
+
+### Dağıtık işçiler (MVP, `#11`)
+
+Tek bir test paketini birden fazla güvenilen Linux makinede (ör. yerelde 4 shard + uzak VM'de 8 shard), ek npm bağımlılığı ve açık port olmadan kalıcı OpenSSH stdio kanallarıyla çalıştırın:
+
+```json
+{
+  "workers": [
+    { "id": "local", "transport": "local", "maxShards": 4 },
+    { "id": "remote", "transport": "ssh", "host": "test-vm", "workspace": "/srv/project", "maxShards": 8 }
+  ]
+}
+```
+
+```sh
+npx shardstack run --workers workers.json
+```
+
+**MVP garantileri ve sınırları:**
+- Global shard kimliği (`ss_<runId>_<index>`, `SHARDSTACK_SHARD_INDEX`) her makinenin yerel port/slot düzeninden (`slotIndex: 1..K_w`) ayrılır; farklı makineler aynı yerel portları çakışmadan kullanır.
+- Planlamadan önce tüm işçilerde önceden hazırlanmış temiz Git checkout, `HEAD`, kilit dosyaları, ShardStack/runner sürümü (`node-test` için birebir Node.js sürümü), sağlayıcı ve etkin yapılandırma eşliği doğrulanır (`--dry-run` shard başlatmadan planı gösterir). Git temizliğinin bozulmaması için `workers.json` dosyasını depo dışında tutun, `.gitignore`'a ekleyin veya hassas olmayan bir envanteri commit edin.
+- SSH üzerinden koordinatör ortam/gizli bilgi aktarımı yapılmaz: OpenSSH `-F /dev/null`, kapalı yönlendirme/multiplexing ve dar bir `sshOptions` izin listesiyle çalışır. Çözümlenebilir hostname/IP ile açık `user`, `port` ve gerekirse `identityFile` kullanın; her işçi kendi operatör kontrollü ortamını ve yerel Docker daemon'ını kullanır.
+- Sıkı shard kabul katmanı tam atanan test anahtarlarını, runner şemasını, çıkış kodunu, terminal `RUN_DONE` bütünlüğünü, koordinatör ve tüm işçilerde kaynak temizliğini ve **zorunlu temizlik onayını** denetler (`strictCleanup: false` olsa bile doğrulanamayan/eksik temizlik her zaman çıkış kodu `2` üretir).
+- `failFastSetup` küme genelinde kurulumu iptal eder; monotonik lease heartbeat mekanizması koordinatör düşerse yerel temizliği tetikler. Dağıtık süreler tek-makine `timings.json` geçmişini bozmadan `timings-distributed.json` dosyasına yazılır.
+- Linux ↔ Linux ve `playwright` / `node-test` desteklenir (`command` runner dağıtık modda reddedilir). Dağıtık `status.json` `schemaVersion: 2` kullanır; merkezi `shardstack monitor` uzak PID/port/Docker sorgusu yapmadan işçi bazlı durumu, ilerlemeyi, portları, süreyi ve temizliği gösterir (MVP'de uzak CPU/RAM alanları `null` kalır). Otomatik kaynak eşitleme, kirli overlay, dağıtık HTML rapor birleştirme, karma işletim sistemi, herkese açık `plan`/`worker`/`merge` CLI komutları ve otomatik shard yeniden atama Faz 3C kapsamındadır.
 
 ### Canlı izleme
 

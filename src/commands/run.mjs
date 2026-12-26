@@ -84,12 +84,20 @@ export async function runSharedPreflight(commands, { cwd, env, logPath, children
     const child = startTree(command, { cwd, env, logPath });
     children.add(child);
     let code;
+    let treeStopped = true;
     try {
       code = await exited(child);
     } finally {
       children.delete(child);
+      treeStopped = await stopTree(child, { graceMs: 5000 });
     }
     if (signal?.aborted) return { code: 'RUN_ABORTED', detail: 'stopped with the run' };
+    if (!treeStopped) {
+      return {
+        code: 'PREFLIGHT_CLEANUP_INCOMPLETE',
+        detail: 'shared preflight left surviving background processes',
+      };
+    }
     if (code !== 0) {
       const tail = redactSecrets(tailOf(logPath, 8), secrets);
       const snippet = tail ? `\n${tail}` : '';
@@ -141,6 +149,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     pwSearchDirs,
     env: { ...env0, ...fillEnv(config.env, dryPlaceholders(config, provider)) },
   });
+  const rootDir = listing.rootDir ?? null;
   const support = new Set(listing.support);
   const all = listing.tests.filter((t) => !support.has(t.project));
   const tests = selectFiles(all, files);
@@ -175,6 +184,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   const selection = unit === 'file' ? quantity(groups) : `${tests.length} tests in ${groups} spec files`;
 
   const printPlan = (count, plan, layout, replanned, overlaps) => {
+    const layoutByIndex = new Map(layout.map((sh) => [sh.index, sh]));
     const capNote = requested
       ? ''
       : dim(` (machine allows ${capacity}${limitingFactors.length ? `, limited by ${limitingFactors.join(', ')}` : ''})`);
@@ -187,7 +197,7 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
       say(yellow(`! Port range overlap: ${overlapMsg}`));
     }
     for (const s of plan.shards) {
-      const sh = layout[s.index - 1];
+      const sh = layoutByIndex.get(s.index) ?? layout[s.index - 1];
       const appPart = config.app.start === null ? 'no app' : `app ${sh.web}`;
       say(dim(`  shard ${s.index}: ${quantity(s.tests.length)}, ~${seconds(s.ms)}, ports ${appPart} / ${provider.portSummary(sh)}`));
     }
@@ -219,8 +229,9 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
   let aborted = null;
   let signalCount = 0;
   const children = new Set();
+  const spawnedTrees = new Set();
   const setupChildren = new Set();
-  const stacks = new Set();
+  const stacks = new Map();
 
   const abort = (reason) => {
     if (aborted) return;
@@ -409,13 +420,14 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     // 3e. Execute shards in parallel (with optional setupConcurrency, failFastSetup & phase tracking).
     if (!fatalError && !aborted) {
       runPhases.start('shards');
+      const layoutByIndex = new Map(layout.map((sh) => [sh.index, sh]));
       for (const s of plan.shards) {
-        const sh = layout[s.index - 1];
+        const sh = layoutByIndex.get(s.index) ?? layout[s.index - 1];
         const shardDir = path.join(runDir, `shard-${sh.index}`);
         const workdir = path.join(shardDir, 'stack');
         const tracker = createPhaseTracker(SHARD_PHASES);
         shardTrackers.set(sh.index, tracker);
-        stacks.add({ shard: sh, workdir, shardDir, tracker });
+        stacks.set(sh.index, { shard: sh, workdir, shardDir, tracker });
       }
       // Once stacks are registered, teardown owns network cleanup (no duplicate prealloc rollback).
       rollbackPrealloc = null;
@@ -437,14 +449,16 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
         config,
         provider,
         pwSearchDirs,
+        rootDir,
         env0,
         runId,
         runDir,
         total: count,
-        shard: layout[s.index - 1],
+        shard: layoutByIndex.get(s.index) ?? layout[s.index - 1],
         tracker: shardTrackers.get(s.index),
         files: filesByProject(s),
         children,
+        spawnedTrees,
         setupChildren,
         stacks,
         runSignal: runAbort.signal,
@@ -467,9 +481,11 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
       say(dim('Cleaning up…'));
       runPhases.start('cleanup');
     }
-    await Promise.all([...children].map((c) => stopTree(c, { graceMs: 5000 })));
+    const allTrees = new Set([...children, ...spawnedTrees]);
+    const stopResults = await Promise.all([...allTrees].map((c) => stopTree(c, { graceMs: 5000 })));
+    const survivingChildren = stopResults.some((ok) => ok === false);
     if (stacks.size) {
-      cleanupFailed = await cleanupStacks([...stacks], {
+      cleanupFailed = await cleanupStacks([...stacks.values()], {
         stopServices: stopShardServices,
         cleanupTracked: (shard, shardDir) => {
           const trackFile = shardDir ? path.join(shardDir, 'docker-resources.jsonl') : null;
@@ -487,6 +503,9 @@ export async function runCommand({ root, shards: requested, files, dryRun = fals
     } else if (rollbackPrealloc) {
       const rbErrors = await rollbackPrealloc();
       if (rbErrors.length) say(yellow(`Network rollback warnings: ${rbErrors.join('; ')}`));
+    }
+    if (survivingChildren && stacks.size) {
+      cleanupFailed = [...new Set([...cleanupFailed, ...stacks.keys()])].sort((a, b) => a - b);
     }
     if (config.app.build !== null && appLock) removeBuilds(appDir, runId);
     if (nextEnv) restoreNextEnv(nextEnv);
@@ -626,6 +645,7 @@ async function runShard({
   config,
   provider,
   pwSearchDirs,
+  rootDir = null,
   env0,
   runId,
   runDir,
@@ -634,6 +654,7 @@ async function runShard({
   tracker,
   files,
   children,
+  spawnedTrees = null,
   setupChildren,
   stacks,
   runSignal,
@@ -643,6 +664,7 @@ async function runShard({
   setupSemaphore,
   preallocatedNetworks,
   isAborted,
+  sanitizeReport = null,
 }) {
   const dir = path.join(runDir, `shard-${shard.index}`);
   const shardOutputDir = path.join(dir, 'artifacts');
@@ -681,6 +703,7 @@ async function runShard({
   const pids = {};
   const track = (child, role = 'step', { isSetup = false } = {}) => {
     children.add(child);
+    spawnedTrees?.add(child);
     if (isSetup) setupChildren.add(child);
     pids[role] = child.pid;
     update({ pids });
@@ -720,7 +743,7 @@ async function runShard({
 
     const workdir = path.join(dir, 'stack');
     provider.prepare(shard, { config, workdir, appUrl });
-    stacks.add({ shard, workdir, shardDir: dir, tracker });
+    if (!stacks.has(shard.index)) stacks.set(shard.index, { shard, workdir, shardDir: dir, tracker });
     await step('db_starting', 'db', 'database up', () => provider.start(shard, {
       config, workdir, env: env0, isAborted: () => setupSignal.aborted, signal: setupSignal, preallocatedNetworks,
     }), { combined: provider.name === 'supabase' });
@@ -739,6 +762,10 @@ async function runShard({
       dbContainers,
     };
     const effectiveEnv = { ...userPassEnvValues(env0, config.safety.passEnv, shardEnv), ...shardEnv };
+    const envLiterals = Object.entries(effectiveEnv)
+      .filter(([k, v]) => /(?:secret|token|key|pass|pwd|auth|jwt)/i.test(k) && typeof v === 'string' && v.length >= 6)
+      .map(([, v]) => v);
+    shardSecrets = [...new Set([...shardSecrets, ...envLiterals])];
     const preCommands = {
       migrate: config.migrate ? fill(config.migrate, values) : null,
       seed: config.seed ? fill(config.seed, values) : null,
@@ -755,12 +782,13 @@ async function runShard({
         serviceProblems.push(...commandProblems({ [`services.${name}.command`]: cmd }, config.safety, shardContext));
       }
     }
+    const scanDirs = [...pwSearchDirs, ...(config.paths.runnerDir ? [config.paths.runnerDir] : [])];
     const problems = [
       ...passEnvProblems(config.safety.passEnv, config.env, config.safety),
       ...envProblems(effectiveEnv, config.safety, shardContext),
       ...commandProblems(preCommands, config.safety, shardContext),
       ...serviceProblems,
-      ...dotEnvProblems(pwSearchDirs, config.env, config.safety, shardContext, config.root),
+      ...dotEnvProblems(scanDirs, config.env, config.safety, shardContext, config.root),
     ];
     if (problems.length) throw new Error(`unsafe shard env: ${problems.join('; ')}`);
     const env = {
@@ -843,12 +871,14 @@ async function runShard({
     }
 
     const outcome = await step('testing', 'test', 'tests done', () => runShardTests(config, {
-      shard, total, runId, runDir, shardDir: dir, files, appUrl, env, pwSearchDirs, values: commandValues, shardContext,
+      shard, total, runId, runDir, shardDir: dir, files, appUrl, env, pwSearchDirs, rootDir, values: commandValues, shardContext,
       track: (child) => track(child, 'runner', { isSetup: false }), log, secrets: shardSecrets,
     }), { isSetup: false });
     result.exitCode = outcome.exitCode;
-    result.report = outcome.report;
-    if (outcome.setupError) result.setupError = outcome.setupError;
+    result.report = (sanitizeReport && outcome.report)
+      ? sanitizeReport(outcome.report, config.runner.type, shardSecrets)
+      : outcome.report;
+    if (outcome.setupError) result.setupError = redactSecrets(outcome.setupError, shardSecrets);
   } catch (error) {
     if (isAborted() || runSignal.aborted) {
       result.setupError = 'stopped with the run';
@@ -885,7 +915,7 @@ async function runShard({
   return result;
 }
 
-function pruneRuns(runsDir) {
+export function pruneRuns(runsDir) {
   let names = [];
   try { names = readdirSync(runsDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return; }
   const live = liveRunIds();
@@ -938,4 +968,182 @@ function printVerdict(summary, runDir, root) {
   else if (summary.exitCode === 1) say(red(`✗ Tests failed: ${line}`));
   else say(red(`✗ Run not trustworthy: ${line}`));
   say(dim(`Logs: ${rel(runDir)}${summary.htmlReport ? `  Report: ${rel(summary.htmlReport)}` : ''}`));
+}
+
+/**
+ * Reusable worker-local shard batch executor shared by distributed workers (#11).
+ * Reuses the exact `runShard`, `preallocateShardNetworks`, `cleanupStacks`, `removeBuilds`,
+ * `restoreNextEnv`, and monotonic phase tracking logic with a single lifecycle map keyed by global
+ * `shard.index` so provider `WeakMap` claims stay intact through teardown.
+ */
+export async function executeShardBatch({
+  config,
+  provider,
+  pwSearchDirs,
+  rootDir = null,
+  env0,
+  runId,
+  runDir,
+  total,
+  layout,
+  shardPlans,
+  runAbort,
+  setupAbort,
+  onShardUpdate = () => {},
+  onSetupFailure = () => {},
+  onShardResult = () => {},
+  manageAppLock = false,
+  getFirstSetupCause = () => null,
+  isAborted = () => false,
+  cleanupDeps = {},
+  sanitizeReport = null,
+}) {
+  const appDir = config.paths.app;
+  const children = new Set();
+  const spawnedTrees = new Set();
+  const setupChildren = new Set();
+  const stacks = new Map();
+  const shardTrackers = new Map();
+  const layoutByIndex = new Map(layout.map((sh) => [sh.index, sh]));
+  const statusAdapter = {
+    update(index, patch) { onShardUpdate(index, patch); },
+  };
+  const onRunAbort = () => {
+    for (const child of children) stopTree(child, { graceMs: 5000 }).catch(() => {});
+  };
+  const onSetupAbort = () => {
+    for (const child of setupChildren) stopTree(child, { graceMs: 5000 }).catch(() => {});
+  };
+  runAbort.signal.addEventListener('abort', onRunAbort, { once: true });
+  setupAbort.signal.addEventListener('abort', onSetupAbort, { once: true });
+  if (runAbort.signal.aborted) onRunAbort();
+  if (setupAbort.signal.aborted) onSetupAbort();
+
+  let nextEnv = null;
+  let preallocatedNetworks = null;
+  let rollbackPrealloc = null;
+  let cleanupFailed = [];
+  let fatalError = null;
+  let outcomes = [];
+
+  try {
+    nextEnv = config.app.framework === 'next' ? snapshotNextEnv(appDir) : null;
+    try {
+      const prealloc = await preallocateShardNetworks(layout, {
+        config,
+        provider,
+        env: env0,
+        signal: runAbort.signal,
+      });
+      preallocatedNetworks = prealloc.created;
+      rollbackPrealloc = prealloc.rollback;
+    } catch (error) {
+      if (error?.rollbackErrors?.length) {
+        cleanupFailed = layout.map((sh) => sh.index);
+      }
+      if (!isAborted() && !runAbort.signal.aborted && error.code !== 'RUN_ABORTED') {
+        const rbNote = error?.rollbackErrors?.length
+          ? `; network rollback failed: ${error.rollbackErrors.join('; ')}`
+          : '';
+        fatalError = { code: error.code || 'NETWORK_CREATE_FAILED', detail: redactSecrets(`${error.message}${rbNote}`) };
+      }
+    }
+
+    if (!fatalError && !isAborted() && !runAbort.signal.aborted) {
+      for (const s of shardPlans) {
+        const sh = layoutByIndex.get(s.index);
+        const shardDir = path.join(runDir, `shard-${sh.index}`);
+        const workdir = path.join(shardDir, 'stack');
+        const tracker = createPhaseTracker(SHARD_PHASES);
+        shardTrackers.set(sh.index, tracker);
+        stacks.set(sh.index, { shard: sh, workdir, shardDir, tracker });
+      }
+      rollbackPrealloc = null;
+
+      let localSetupCause = null;
+      const handleSetupFailure = (shardIndex, message) => {
+        if (!localSetupCause) {
+          localSetupCause = { shard: shardIndex, message };
+          onSetupFailure(shardIndex, message);
+        }
+        if (config.failFastSetup) {
+          setupAbort.abort(localSetupCause);
+          for (const child of setupChildren) stopTree(child, { graceMs: 5000 }).catch(() => {});
+        }
+      };
+      const setupSemaphore = config.shards.setupConcurrency ? createSemaphore(config.shards.setupConcurrency) : null;
+
+      outcomes = await Promise.all(shardPlans.map(async (s) => {
+        const res = await runShard({
+          status: statusAdapter,
+          config,
+          provider,
+          pwSearchDirs,
+          rootDir,
+          env0,
+          runId,
+          runDir,
+          total,
+          shard: layoutByIndex.get(s.index),
+          tracker: shardTrackers.get(s.index),
+          files: filesByProject(s),
+          children,
+          spawnedTrees,
+          setupChildren,
+          stacks,
+          runSignal: runAbort.signal,
+          setupAbort,
+          getFirstSetupCause: () => getFirstSetupCause() ?? localSetupCause,
+          onSetupFailure: handleSetupFailure,
+          setupSemaphore,
+          preallocatedNetworks,
+          isAborted: () => isAborted() || runAbort.signal.aborted,
+          sanitizeReport,
+        });
+        onShardResult(res);
+        return res;
+      }));
+    }
+  } finally {
+    runAbort.signal.removeEventListener('abort', onRunAbort);
+    setupAbort.signal.removeEventListener('abort', onSetupAbort);
+    const allTrees = new Set([...children, ...spawnedTrees]);
+    const stopResults = await Promise.all([...allTrees].map((c) => stopTree(c, { graceMs: 5000 })));
+    const survivingChildren = stopResults.some((ok) => ok === false);
+    const stopServicesFn = cleanupDeps.stopServices ?? stopShardServices;
+    const discardOwnerFn = cleanupDeps.discardOwnerFile ?? discardTrackedOwnerFile;
+    const cleanupTrackedFn = cleanupDeps.cleanupTracked ?? ((shard, shardDir) => {
+      const trackFile = shardDir ? path.join(shardDir, 'docker-resources.jsonl') : null;
+      const records = trackFile ? readTrackedResources(trackFile) : [];
+      const res = cleanupTrackedResources(records, {
+        projectId: shard.projectId,
+        allowCleanup: Boolean(config.dockerTracking?.allowCleanup),
+      });
+      if (!res.errors.length) discardOwnerFn(shard.projectId);
+      return res.errors;
+    });
+    if (stacks.size) {
+      cleanupFailed = await cleanupStacks([...stacks.values()], {
+        stopServices: stopServicesFn,
+        cleanupTracked: cleanupTrackedFn,
+        remove: (shard, workdir) => provider.remove(shard, { workdir, env: env0, reuseNetwork: Boolean(config.network?.reuse) }),
+        update: statusAdapter.update,
+      });
+    } else if (rollbackPrealloc) {
+      const rbErrors = await rollbackPrealloc();
+      if (rbErrors.length) cleanupFailed = layout.map((sh) => sh.index);
+    }
+    if (survivingChildren) {
+      cleanupFailed = [...new Set([...cleanupFailed, ...layout.map((sh) => sh.index)])].sort((a, b) => a - b);
+    }
+    if (config.app.build !== null && manageAppLock) removeBuilds(appDir, runId);
+    if (nextEnv) restoreNextEnv(nextEnv);
+  }
+
+  return {
+    outcomes,
+    cleanupFailed,
+    fatalError,
+    shardPhases: [...shardTrackers.entries()].map(([index, tr]) => ({ index, phases: tr.snapshot() })),
+  };
 }

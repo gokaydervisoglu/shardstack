@@ -294,13 +294,26 @@ export interface PhaseTimingEntry {
 
 /** One monitor --json response or one line from monitor --jsonl. */
 export interface MonitorSnapshot {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   timestamp: string;
   registryReadable: boolean;
   host: { platform: string; cpuThreads: number; availableRamGiB: number; cpuTempC: number | null };
   staleLeftovers: { containers: number; volumes: number; networks: number } | null;
   runs: Array<{
     runId: string;
+    distributed?: boolean;
+    planHash?: string | null;
+    workers?: Array<{
+      id: string;
+      transport: 'local' | 'ssh';
+      host: string;
+      state: string;
+      cleanup: string;
+      maxShards: number | null;
+      allocatedShards: number;
+      lastSeenAt: number;
+      disconnected: boolean;
+    }>;
     root: string;
     projectName: string;
     pid: number;
@@ -318,13 +331,48 @@ export interface MonitorSnapshot {
       heldBy: string[];
       allocation: { shards: number; cpuThreads: number; ramGiB: number; networks: number } | null;
     } | null;
-    portConflicts: Array<{ index: number; name?: string; port?: number; reason: string }>;
+    portConflicts: Array<{ index: number; workerId?: string; name?: string; port?: number; reason: string }>;
     shards: MonitorShard[];
   }>;
 }
 
+export interface DistributedPortOverrides {
+  app?: number;
+  database?: number;
+  supabase?: number;
+  step?: number;
+  services?: number;
+}
+
+export interface DistributedWorkerConfig {
+  id: string;
+  transport: 'local' | 'ssh';
+  maxShards?: number | null;
+  ports?: DistributedPortOverrides | null;
+  host?: string;
+  user?: string | null;
+  port?: number | null;
+  identityFile?: string | null;
+  workspace?: string;
+  nodePath?: string;
+  shardstackBin?: string;
+  sshOptions?: string[];
+}
+
+export interface DistributedWorkersConfig {
+  workers: DistributedWorkerConfig[];
+  leaseTtlSec?: number;
+  heartbeatIntervalSec?: number;
+  prepareTimeoutSec?: number;
+  teardownTimeoutSec?: number;
+}
+
 export interface MonitorShard {
   index: number;
+  slotIndex?: number;
+  workerId?: string;
+  host?: string;
+  transport?: 'local' | 'ssh';
   projectId: string;
   state: string;
   elapsedMs: number;

@@ -1,7 +1,7 @@
 // Pluggable test runner abstraction: defaults to Playwright (100% backwards-compatible) and also
 // supports Node's built-in test runner (`node-test`, invoked directly via argument array without a
 // shell) and generic shell commands (`command`).
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commandProblems, fill, redactSecrets } from '../env.mjs';
@@ -155,7 +155,7 @@ export async function listSuite(config, { pwSearchDirs, env }) {
         error: null,
       })),
       support: [],
-      testDirs: { 'node-test': testDir },
+      rootDir: testDir,
     };
   }
   // runner.type === 'command'
@@ -175,7 +175,7 @@ export async function listSuite(config, { pwSearchDirs, env }) {
         error: null,
       })),
       support: [],
-      testDirs: { command: testDir },
+      rootDir: testDir,
     };
   }
   return {
@@ -191,12 +191,12 @@ export async function listSuite(config, { pwSearchDirs, env }) {
       error: null,
     }],
     support: [],
-    testDirs: {},
+    rootDir: null,
   };
 }
 
 /** Executes the active runner's tests for one shard and returns `{ exitCode, report, setupError }`. */
-export async function runShardTests(config, { shard, total, runId, runDir, shardDir, files, appUrl, env, pwSearchDirs, values, shardContext, track, log, secrets = [] }) {
+export async function runShardTests(config, { shard, total, runId, runDir, shardDir, files, appUrl, env, pwSearchDirs, rootDir = null, values, shardContext, track, log, secrets = [] }) {
   const runner = config.runner;
   const reportJson = path.join(shardDir, 'report.json');
   const projectId = shard.projectId ?? (runId && shard.index ? `ss_${runId}_${shard.index}` : '');
@@ -207,11 +207,14 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
   };
 
   if (runner.type === 'playwright') {
+    const blobDir = path.join(shardDir, 'blob');
+    mkdirSync(blobDir, { recursive: true, mode: 0o700 });
     const pwEnv = {
       ...env, ...trackingEnv, SHARDSTACK_PROGRESS_FILE: path.join(shardDir, 'progress.json'),
       [ENV.files]: JSON.stringify(files), [ENV.appUrl]: appUrl, [ENV.outputDir]: path.join(shardDir, 'test-results'),
-      [ENV.reportJson]: reportJson, [ENV.blobDir]: path.join(runDir, 'blob'), [ENV.runId]: runId,
+      [ENV.reportJson]: reportJson, [ENV.blobDir]: blobDir, [ENV.runId]: runId,
       [ENV.index]: String(shard.index), [ENV.total]: String(total), PLAYWRIGHT_HTML_OPEN: 'never',
+      ...(rootDir ? { [ENV.rootDir]: rootDir } : {}),
     };
     const cli = playwrightCli(config.paths.app, pwSearchDirs);
     const exitCode = await exited(track(startProcess(process.execPath, [cli, 'test', '-c', config.paths.playwrightShardConfig], {
@@ -322,10 +325,32 @@ export async function runShardTests(config, { shard, total, runId, runDir, shard
 /** Merges Playwright HTML blob reports when using the Playwright runner; returns null for other runners. */
 export async function mergeRunnerReports(config, { appDir, pwSearchDirs, runDir, env }) {
   if (config.runner.type !== 'playwright') return null;
-  const blobDir = path.join(runDir, 'blob');
-  if (!existsSync(blobDir) || !readdirSync(blobDir).length) return null;
+  const sources = [];
+  const legacyBlobDir = path.join(runDir, 'blob');
+  if (existsSync(legacyBlobDir)) {
+    for (const f of readdirSync(legacyBlobDir)) if (f.endsWith('.zip')) sources.push(path.join(legacyBlobDir, f));
+  }
+  if (existsSync(runDir)) {
+    for (const entry of readdirSync(runDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^shard-\d+$/.test(entry.name)) continue;
+      const shardBlob = path.join(runDir, entry.name, 'blob');
+      if (!existsSync(shardBlob)) continue;
+      for (const f of readdirSync(shardBlob)) if (f.endsWith('.zip')) sources.push(path.join(shardBlob, f));
+    }
+  }
+  if (!sources.length) return null;
+  const mergeDir = path.join(runDir, 'blob-merged');
+  rmSync(mergeDir, { recursive: true, force: true });
+  mkdirSync(mergeDir, { recursive: true, mode: 0o700 });
+  const usedNames = new Set();
+  for (const src of sources) {
+    let base = path.basename(src);
+    if (usedNames.has(base)) base = `${path.basename(path.dirname(path.dirname(src)))}-${base}`;
+    usedNames.add(base);
+    copyFileSync(src, path.join(mergeDir, base));
+  }
   const out = path.join(runDir, 'html-report');
-  const r = await runProcess(process.execPath, [playwrightCli(appDir, pwSearchDirs), 'merge-reports', '--reporter', 'html', blobDir], {
+  const r = await runProcess(process.execPath, [playwrightCli(appDir, pwSearchDirs), 'merge-reports', '--reporter', 'html', mergeDir], {
     cwd: appDir, env: { ...env, PLAYWRIGHT_HTML_OUTPUT_DIR: out, PLAYWRIGHT_HTML_REPORT: out, PLAYWRIGHT_HTML_OPEN: 'never' }, timeoutMs: 5 * 60000,
   });
   return r.code === 0 && existsSync(path.join(out, 'index.html')) ? path.join(out, 'index.html') : null;

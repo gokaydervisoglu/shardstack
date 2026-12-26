@@ -7,24 +7,39 @@ import { layoutServicePorts } from './services.mjs';
 export const SUPABASE_PORTS = Object.freeze({ inspector: 0, api: 1, db: 2, shadow: 3, pooler: 4, studio: 5, inbucket: 6, smtp: 7, pop3: 8, analytics: 9 });
 
 /**
- * Ports and project id of each shard. Shard k (1-based) owns the app port `ports.app + k`
- * and whatever database port(s) the active provider allocates via `provider.layoutPorts(k, ports)`.
- * When `provider` is omitted, defaults to the Supabase port block layout for backwards compatibility.
- * @param {number} count
+ * Ports and project id of each shard.
+ * - When `countOrSpecs` is a number `count`, shard k (1-based) owns global `index = k` and host-local
+ *   `slotIndex = k` (100% backwards-compatible).
+ * - When `countOrSpecs` is an array of `{ index, slotIndex }`, global identity (`projectId`) uses
+ *   `index` (`1..99`) while host-local ports (`web`, DB, Supabase, sidecars) use `slotIndex` (`1..32`).
+ * @param {number | Array<{ index: number, slotIndex?: number }>} countOrSpecs
  * @param {string} runId
- * @param {{ app: number, database?: number, supabase?: number, step: number }} ports
+ * @param {{ app: number, database?: number, supabase?: number, step: number, services?: number }} ports
  * @param {{ layoutPorts: (index: number, ports: any) => Record<string, any> } | null} [provider]
  */
-export function layoutShards(count, runId, ports, provider = null, services = null) {
+export function layoutShards(countOrSpecs, runId, ports, provider = null, services = null) {
   if (!/^[a-z0-9]{8}$/.test(runId)) throw new Error(`invalid run id: ${runId}`);
-  return Array.from({ length: count }, (_, i) => {
-    const index = i + 1;
+  const specs = Array.isArray(countOrSpecs)
+    ? countOrSpecs.map((spec) => {
+      const index = spec?.index;
+      const slotIndex = spec?.slotIndex ?? spec?.index;
+      if (!Number.isInteger(index) || index < 1 || index > 99) {
+        throw new Error(`invalid global shard index: ${index} (expected 1..99)`);
+      }
+      if (!Number.isInteger(slotIndex) || slotIndex < 1 || slotIndex > 32) {
+        throw new Error(`invalid local slotIndex: ${slotIndex} (expected 1..32)`);
+      }
+      return { index, slotIndex };
+    })
+    : Array.from({ length: countOrSpecs }, (_, i) => ({ index: i + 1, slotIndex: i + 1 }));
+
+  return specs.map(({ index, slotIndex }) => {
     const extra = provider
-      ? provider.layoutPorts(index, ports)
-      : defaultSupabaseLayout(index, ports);
-    const svcPorts = layoutServicePorts(index, ports, services);
+      ? provider.layoutPorts(slotIndex, ports)
+      : defaultSupabaseLayout(slotIndex, ports);
+    const svcPorts = layoutServicePorts(slotIndex, ports, services);
     const withServices = Object.keys(svcPorts).length ? { services: svcPorts } : {};
-    return { index, projectId: `ss_${runId}_${index}`, web: ports.app + index, ...extra, ...withServices };
+    return { index, slotIndex, projectId: `ss_${runId}_${index}`, web: ports.app + slotIndex, ...extra, ...withServices };
   });
 }
 
@@ -55,12 +70,13 @@ export function explainAutoShardCount({ cpuThreads, availableGiB, freeGiB, freeW
     networks: (networksPerShard > 0 && Number.isFinite(freeNetworks)) ? Math.floor(freeNetworks / networksPerShard) : Infinity,
   };
   const rawMin = Math.min(...Object.values(limits));
+  const rawAvailable = Math.max(0, rawMin);
   const count = Math.max(1, rawMin);
   const limitingFactors = Object.entries(limits)
     .filter(([key, value]) => key !== 'max' && value < shards.max && value === rawMin)
     .map(([key]) => key);
   const insufficientNetworks = Number.isFinite(limits.networks) && limits.networks < 1;
-  return { count, rawMin, limits, limitingFactors, insufficientNetworks };
+  return { count, rawMin, rawAvailable, limits, limitingFactors, insufficientNetworks };
 }
 
 /**
@@ -110,6 +126,73 @@ export function planShards(tests, timings, count) {
     target.tests.push(...group.tests);
   }
   return { shards, untimed: [...groups.values()].reduce((n, g) => n + g.untimed, 0), estimateMs: estimate };
+}
+
+/**
+ * Builds a capacity-aware static distributed shard plan across workers, preserving global shard
+ * identity (`index: 1..N`) while assigning each worker contiguous local slots (`slotIndex: 1..K_w`).
+ * Trims allocations proportionally (round-robin from the largest workers) when fewer test groups
+ * or an explicit global `--shards` limit is smaller than total cluster capacity.
+ * @param {Array<{ key: string, project: string, file: string }>} tests
+ * @param {Record<string, number>} timings
+ * @param {Array<{ workerId: string, shards: number }>} workerAllocations
+ * @param {{ requestedShards?: number }} [options]
+ */
+export function planDistributedShards(tests, timings, workerAllocations, { requestedShards } = {}) {
+  const groupCount = new Set(tests.map((t) => `${t.project}\u0000${t.file}`)).size;
+  if (groupCount < 1) throw new Error('cannot build distributed plan with zero test groups');
+  const active = workerAllocations
+    .filter((w) => w && typeof w.workerId === 'string' && Number.isInteger(w.shards) && w.shards > 0)
+    .map((w) => ({ workerId: w.workerId, shards: Math.min(32, w.shards) }));
+  const clusterCapacity = active.reduce((sum, w) => sum + w.shards, 0);
+  if (clusterCapacity < 1) throw new Error('no worker has available shard capacity');
+  if (requestedShards !== undefined && requestedShards > Math.min(99, clusterCapacity)) {
+    throw new Error(`--shards ${requestedShards} exceeds cluster capacity (${Math.min(99, clusterCapacity)})`);
+  }
+
+  const targetTotal = Math.max(1, Math.min(requestedShards ?? clusterCapacity, groupCount, 99));
+  let total = active.reduce((sum, w) => sum + w.shards, 0);
+  while (total > targetTotal) {
+    // Reduce from the worker currently holding the most shards (ties broken from the end).
+    let pick = active[0];
+    for (const w of active) {
+      if (w.shards > pick.shards) pick = w;
+    }
+    if (pick.shards <= 0) break;
+    pick.shards--;
+    total--;
+  }
+
+  const usedWorkers = active.filter((w) => w.shards > 0);
+  const basePlan = planShards(tests, timings, targetTotal);
+  const shards = [];
+  const byWorker = new Map();
+  let cursor = 0;
+  for (const w of usedWorkers) {
+    const workerShards = [];
+    for (let slotIndex = 1; slotIndex <= w.shards; slotIndex++) {
+      const assigned = basePlan.shards[cursor++];
+      const entry = {
+        index: assigned.index,
+        slotIndex,
+        workerId: w.workerId,
+        ms: assigned.ms,
+        groups: assigned.groups,
+        tests: assigned.tests,
+      };
+      shards.push(entry);
+      workerShards.push(entry);
+    }
+    byWorker.set(w.workerId, workerShards);
+  }
+  return {
+    totalShards: shards.length,
+    clusterCapacity,
+    untimed: basePlan.untimed,
+    estimateMs: basePlan.estimateMs,
+    shards,
+    byWorker,
+  };
 }
 
 /** Spec files of one shard per Playwright project, the form the shard config reads. */

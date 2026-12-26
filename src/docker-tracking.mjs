@@ -23,7 +23,7 @@ const VALID_MODES = new Set(['observe', 'cleanup']);
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,255}$/;
 const tail = (text, n = 2) => String(text ?? '').trim().split('\n').slice(-n).join('\n');
 
-const defaultDockerExec = (args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const defaultDockerExec = (args, timeout = 15000) => execFileSync('docker', args, { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
 
 function currentEngineId(exec = defaultDockerExec) {
   try {

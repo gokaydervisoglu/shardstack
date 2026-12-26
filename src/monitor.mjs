@@ -60,8 +60,9 @@ export function resolveDisplayNames(entries) {
 function readStatus(entry) {
   if (typeof entry.runDir !== 'string') return null;
   const data = readJson(path.join(entry.runDir, 'status.json'), null);
-  if (data?.runId !== entry.runId || data.schemaVersion !== 1 || !Array.isArray(data.shards)) return null;
+  if (data?.runId !== entry.runId || ![1, 2].includes(data.schemaVersion) || !Array.isArray(data.shards)) return null;
   if (!data.shards.every((s) => Number.isInteger(s?.index) && s.ports && s.pids && s.projectId === `ss_${entry.runId}_${s.index}`)) return null;
+  if (data.schemaVersion === 2 && !data.shards.every((s) => typeof s.workerId === 'string' && s.workerId)) return null;
   return data;
 }
 
@@ -84,9 +85,14 @@ export function snapshot(entries, { rows, ports, docker, tracked = null, now = D
     if (!alive) continue;
     live.add(runId);
     for (const shard of data?.shards ?? []) {
-      for (const [name, port] of Object.entries(shard.ports)) {
-        if (!claims.has(port)) claims.set(port, []);
-        claims.get(port).push(`${runId}/${shard.index}/${name}`);
+      const scope = (shard.transport === 'ssh' && shard.workerId)
+        ? (shard.hostId ? `host:${shard.hostId}` : `run:${runId}:worker:${shard.workerId}`)
+        : 'local';
+      for (const [name, port] of Object.entries(shard.ports ?? {})) {
+        if (!Number.isInteger(port)) continue;
+        const claimKey = `${scope}:${port}`;
+        if (!claims.has(claimKey)) claims.set(claimKey, []);
+        claims.get(claimKey).push(`${runId}/${shard.index}/${name}`);
       }
     }
   }
@@ -95,28 +101,49 @@ export function snapshot(entries, { rows, ports, docker, tracked = null, now = D
     if ((root && cwd !== root) || (run && run !== runId)) continue;
     const state = !alive && !departed ? 'stale' : data?.state ?? 'unknown';
     const started = data?.started ?? Date.parse(startedAt);
+    const distributed = data?.schemaVersion === 2 || data?.distributed === true;
     const portConflicts = [];
     const shards = (data?.shards ?? []).map((s) => {
       const { index, projectId, plannedMs, cleanup } = s;
-      const roots = alive ? Object.values(s.pids).filter(Number.isInteger) : [];
-      const members = rows ? tree(rows, roots) : null;
-      const item = docker?.get(projectId);
-      const stats = docker && !departed && (item?.expected ?? 0) === (item?.stats.length ?? 0) ? item?.stats ?? [] : null;
-      const resources = {
-        hostCpuPct: sum(members, 'cpu'), hostRamMiB: sum(members, 'ram'),
-        dockerCpuPct: sum(stats, 'cpu'), dockerRamMiB: sum(stats, 'ram'),
-        totalCpuPct: members && stats ? round(sum(members, 'cpu') + sum(stats, 'cpu')) : null,
-        totalRamMiB: members && stats ? round(sum(members, 'ram') + sum(stats, 'ram')) : null,
-      };
+      const isRemote = distributed && s.transport === 'ssh';
+      const scope = (s.transport === 'ssh' && s.workerId)
+        ? (s.hostId ? `host:${s.hostId}` : `run:${runId}:worker:${s.workerId}`)
+        : 'local';
+      const roots = alive && !isRemote ? Object.values(s.pids).filter(Number.isInteger) : [];
+      const members = rows && !isRemote ? tree(rows, roots) : null;
+      const item = !isRemote ? docker?.get(projectId) : null;
+      const stats = !isRemote && docker && !departed && (item?.expected ?? 0) === (item?.stats.length ?? 0) ? item?.stats ?? [] : null;
+      const resources = isRemote && s.resources
+        ? {
+          hostCpuPct: s.resources.hostCpuPct ?? null,
+          hostRamMiB: s.resources.hostRamMiB ?? null,
+          dockerCpuPct: s.resources.dockerCpuPct ?? null,
+          dockerRamMiB: s.resources.dockerRamMiB ?? null,
+          totalCpuPct: s.resources.totalCpuPct ?? null,
+          totalRamMiB: s.resources.totalRamMiB ?? null,
+        }
+        : {
+          hostCpuPct: sum(members, 'cpu'), hostRamMiB: sum(members, 'ram'),
+          dockerCpuPct: sum(stats, 'cpu'), dockerRamMiB: sum(stats, 'ram'),
+          totalCpuPct: members && stats ? round(sum(members, 'cpu') + sum(stats, 'cpu')) : null,
+          totalRamMiB: members && stats ? round(sum(members, 'ram') + sum(stats, 'ram')) : null,
+        };
       const bindings = {};
-      for (const [name, port] of Object.entries(s.ports)) {
+      for (const [name, port] of Object.entries(s.ports ?? {})) {
+        if (!Number.isInteger(port)) continue;
+        const others = alive ? (claims.get(`${scope}:${port}`) ?? []).filter((id) => id !== `${runId}/${index}/${name}`) : [];
+        if (isRemote) {
+          const conflict = others.length ? `overlap ${others.join(', ')}` : null;
+          if (conflict) portConflicts.push({ index, workerId: s.workerId, name, port, reason: conflict });
+          bindings[name] = { port, status: conflict ? 'conflict' : 'unknown', listener: null, conflict };
+          continue;
+        }
         const binding = ports?.get(port);
         const listener = binding?.pid ?? null;
         const owned = item?.ports.has(port) || (listener && members?.some((p) => p.pid === listener));
-        const others = alive ? claims.get(port).filter((id) => id !== `${runId}/${index}/${name}`) : [];
         const foreign = alive && !owned && listener && members && (name === 'app' || !binding.docker) && !s.ended;
         const conflict = others.length ? `overlap ${others.join(', ')}` : foreign ? `pid ${listener}` : null;
-        if (conflict) portConflicts.push({ index, name, port, reason: conflict });
+        if (conflict) portConflicts.push({ index, ...(s.workerId ? { workerId: s.workerId } : {}), name, port, reason: conflict });
         const status = conflict ? 'conflict' : owned ? 'bound' : ports?.has(port) ? 'listening' : ports ? 'free' : 'unknown';
         bindings[name] = { port, status, listener, conflict };
       }
@@ -125,31 +152,46 @@ export function snapshot(entries, { rows, ports, docker, tracked = null, now = D
       const testPhase = phases?.test;
       const testElapsedMs = testPhase?.durationMs != null
         ? testPhase.durationMs
-        : (testPhase?.startedAt != null ? Math.max(0, (s.ended ?? now) - testPhase.startedAt) : null);
-      const trackedRecs = tracked?.get(projectId);
-      const tracking = item?.tracking ?? (trackedRecs?.length ? {
+        : (!isRemote && testPhase?.startedAt != null ? Math.max(0, (s.ended ?? now) - testPhase.startedAt) : null);
+      const trackedRecs = !isRemote ? tracked?.get(projectId) : null;
+      const tracking = !isRemote ? (item?.tracking ?? (trackedRecs?.length ? {
         registered: trackedRecs.length,
         observed: trackedRecs.filter((r) => r.mode !== 'cleanup').length,
         cleanupEligible: trackedRecs.filter((r) => r.mode === 'cleanup').length,
         matched: null,
         coverage: 'unknown',
-      } : null);
+      } : null)) : null;
+      const shardProgress = isRemote
+        ? (s.progress ?? null)
+        : (['testing', 'passed', 'failed', 'aborted', 'setup_failed'].includes(s.state) ? (s.progress ?? progress(runDir, index)) : null);
       return {
-        index, projectId, state: s.state, elapsedMs: (s.ended ?? now) - started, plannedMs,
+        index,
+        ...(s.workerId ? { workerId: s.workerId, host: s.host ?? s.workerId, transport: s.transport ?? 'ssh', slotIndex: s.slotIndex ?? index } : {}),
+        projectId,
+        state: s.state,
+        elapsedMs: isRemote && Number.isFinite(s.workerElapsedMs) ? s.workerElapsedMs : (s.ended ?? now) - started,
+        plannedMs,
         testElapsedMs,
-        stepMs: s.stepStarted ? (s.ended ?? now) - s.stepStarted : null,
+        stepMs: !isRemote && s.stepStarted ? (s.ended ?? now) - s.stepStarted : null,
         phases,
-        pids: s.pids, ports: bindings, resources,
-        progress: ['testing', 'passed', 'failed', 'aborted', 'setup_failed'].includes(s.state) ? progress(runDir, index) : null,
+        pids: isRemote ? {} : s.pids,
+        ports: bindings,
+        resources,
+        progress: shardProgress,
         ...(tracking ? { tracking } : {}),
-        cleanup: { state: cleanup, remainingProcesses: members?.length ?? roots.filter(isAlive).length,
-          containers: docker && !departed ? item?.containers ?? 0 : null,
-          volumes: docker && !departed ? item?.volumes ?? 0 : null,
-          networks: docker && !departed ? item?.networks ?? 0 : null },
+        cleanup: isRemote
+          ? { state: cleanup, remainingProcesses: 0, containers: null, volumes: null, networks: null }
+          : {
+            state: cleanup, remainingProcesses: members?.length ?? roots.filter(isAlive).length,
+            containers: docker && !departed ? item?.containers ?? 0 : null,
+            volumes: docker && !departed ? item?.volumes ?? 0 : null,
+            networks: docker && !departed ? item?.networks ?? 0 : null,
+          },
       };
     });
     runs.push({
       runId,
+      ...(distributed ? { distributed: true, planHash: data?.planHash ?? null, workers: data?.workers ?? [] } : {}),
       root: cwd,
       projectName: displayNames.get(runId) ?? path.basename(cwd || ''),
       pid,
@@ -208,8 +250,9 @@ export function createMonitor({ once, docker = true, root, run } = {}) {
     if (once) await pending;
     const active = entries.some((e) => e.alive && e.data);
     const [rows, ports] = await Promise.all([active ? processes() : null, active ? listeners() : null]);
-    const roots = entries.flatMap((e) => e.alive && e.data ? e.data.shards.flatMap((s) => Object.values(s.pids)) : []);
+    const roots = entries.flatMap((e) => e.alive && e.data ? e.data.shards.filter((s) => !(e.data.schemaVersion === 2 && s.transport === 'ssh')).flatMap((s) => Object.values(s.pids)) : []);
     await sampleCpu(rows, roots);
-    return { ...snapshot(entries, { rows, ports, docker: registry ? sample : null, tracked, root, run }), registryReadable: !!registry };
+    const hasDistributed = entries.some((e) => e.data?.schemaVersion === 2);
+    return { ...snapshot(entries, { rows, ports, docker: registry ? sample : null, tracked, root, run }), ...(hasDistributed ? { schemaVersion: 2 } : {}), registryReadable: !!registry };
   };
 }

@@ -38,7 +38,7 @@ test('shardConfig narrows projects to the shard files and drops webServer', () =
 
 test('list mode reports the support projects', () => {
   const config = withEnv({ [ENV.mode]: 'list' }, () => shardConfig(base));
-  assert.deepEqual(config.metadata.shardstack, { mode: 'list', support: ['setup'] });
+  assert.deepEqual(config.metadata.shardstack, { mode: 'list', support: ['setup'], supportByProject: { chromium: ['setup'] } });
   assert.equal(config.projects, base.projects);
 });
 

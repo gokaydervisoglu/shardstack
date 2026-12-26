@@ -119,9 +119,13 @@ export function inspectSchedulerState(scopeDir, { probe = {} } = {}) {
  * ShardStack ports and pre-probed external occupied host ports so two concurrent runs can never
  * reserve overlapping ports.
  */
-function pickPortsSync({ count, runId, config, provider, allowReplan, blockedPorts, rangeProbe = {} }) {
+function pickPortsSync({ count, shardSpecs = null, runId, config, provider, allowReplan, blockedPorts, rangeProbe = {} }) {
+  const planTarget = Array.isArray(shardSpecs) && shardSpecs.length ? shardSpecs : count;
+  const maxSlot = Array.isArray(shardSpecs) && shardSpecs.length
+    ? Math.max(...shardSpecs.map((s) => s.slotIndex ?? s.index))
+    : count;
   let effectivePorts = { ...config.ports };
-  const initialPlan = effectivePortPlan(count, runId, config, provider, effectivePorts);
+  const initialPlan = effectivePortPlan(planTarget, runId, config, provider, effectivePorts);
   const overlaps = detectRangeOverlaps(initialPlan.entries, rangeProbe);
   const blocked = (entries) => entries.filter((e) => blockedPorts.has(e.port));
   const initialConflicts = blocked(initialPlan.entries);
@@ -161,9 +165,9 @@ function pickPortsSync({ count, runId, config, provider, allowReplan, blockedPor
 
   for (const group of groups) {
     const oldBase = group === 'app' ? effectivePorts.app : group === 'database' ? effectivePorts.database : effectivePorts.services;
-    const stride = group === 'app' ? Math.max(10, count)
-      : group === 'database' ? Math.max(effectivePorts.step * count, effectivePorts.step)
-      : Math.max(10, Object.keys(config.services ?? {}).length * count);
+    const stride = group === 'app' ? Math.max(10, maxSlot)
+      : group === 'database' ? Math.max(effectivePorts.step * maxSlot, effectivePorts.step)
+      : Math.max(10, Object.keys(config.services ?? {}).length * maxSlot);
     const preferred = [];
     const fallback = [];
     const seen = new Set([oldBase]);
@@ -192,7 +196,7 @@ function pickPortsSync({ count, runId, config, provider, allowReplan, blockedPor
         return nextBounds && ob && nextBounds[1] >= ob[0] && nextBounds[0] <= ob[1];
       });
       if (siblingOverlap) continue;
-      const candPlan = effectivePortPlan(count, runId, config, provider, nextPorts);
+      const candPlan = effectivePortPlan(planTarget, runId, config, provider, nextPorts);
       const groupEntries = candPlan.entries.filter((e) => e.group === group);
       if (!blocked(groupEntries).length) {
         chosen = { base, nextPorts };
@@ -206,7 +210,7 @@ function pickPortsSync({ count, runId, config, provider, allowReplan, blockedPor
     replanned.push({ group, from: oldBase, to: chosen.base });
   }
 
-  const finalPlan = effectivePortPlan(count, runId, config, provider, effectivePorts);
+  const finalPlan = effectivePortPlan(planTarget, runId, config, provider, effectivePorts);
   const finalOverlaps = detectRangeOverlaps(finalPlan.entries, rangeProbe);
   return { ok: true, layout: finalPlan.layout, entries: finalPlan.entries, effectivePorts, conflicts: [], replanned, overlaps: finalOverlaps };
 }
@@ -223,6 +227,7 @@ export async function admitRun({
   config,
   provider,
   requestedShards = undefined,
+  shardSpecs = null,
   groups,
   hostProbe,
   env = process.env,
@@ -238,12 +243,13 @@ export async function admitRun({
   const mode = config.scheduler?.mode ?? 'independent';
   const perShard = config.shards.perShard;
   const perShardNets = networksPerShard(config).total;
-  const maxAllowed = Math.max(1, Math.min(groups, config.shards.max));
+  const fixedSpecs = Array.isArray(shardSpecs) && shardSpecs.length ? shardSpecs : null;
+  const maxAllowed = fixedSpecs ? fixedSpecs.length : Math.max(1, Math.min(groups, config.shards.max));
 
   if (mode === 'independent') {
-    const count = Math.max(1, Math.min(requestedShards ?? hostProbe.capacity ?? maxAllowed, maxAllowed));
+    const count = fixedSpecs ? fixedSpecs.length : Math.max(1, Math.min(requestedShards ?? hostProbe.capacity ?? maxAllowed, maxAllowed));
     const allowReplan = Boolean(config.ports?.autoReplan);
-    const resolved = await resolvePortPlan({ count, runId, config, provider, allowReplan, checkFree, rangeProbe });
+    const resolved = await resolvePortPlan({ count, shardSpecs: fixedSpecs, runId, config, provider, allowReplan, checkFree, rangeProbe });
     if (!resolved.ok) {
       const sample = resolved.conflicts.slice(0, 5).map((c) => `shard ${c.shard} ${c.name}:${c.port} (${c.reason})`).join('; ');
       throw new PortConflictError(`active port conflict before setup: ${sample}`, resolved.conflicts);
@@ -351,8 +357,8 @@ export async function admitRun({
               },
             };
           }
-          const count = Math.max(1, Math.min(requestedShards ?? hostProbe.capacity ?? maxAllowed, maxAllowed));
-          const picked = pickPortsSync({ count, runId, config, provider, allowReplan, blockedPorts: externalOccupied, rangeProbe });
+          const count = fixedSpecs ? fixedSpecs.length : Math.max(1, Math.min(requestedShards ?? hostProbe.capacity ?? maxAllowed, maxAllowed));
+          const picked = pickPortsSync({ count, shardSpecs: fixedSpecs, runId, config, provider, allowReplan, blockedPorts: externalOccupied, rangeProbe });
           if (!picked.ok) {
             return { admitted: false, fatalPortConflicts: picked.conflicts };
           }
@@ -401,11 +407,18 @@ export async function admitRun({
           : Infinity;
 
         let count;
-        if (requestedShards !== undefined) {
-          const target = Math.max(1, Math.min(requestedShards, maxAllowed));
+        const effectiveRequested = fixedSpecs ? fixedSpecs.length : requestedShards;
+        if (effectiveRequested !== undefined) {
+          const target = fixedSpecs ? fixedSpecs.length : Math.max(1, Math.min(effectiveRequested, maxAllowed));
           const needCpu = round2(target * perShard.cpuThreads);
           const needRam = round2(target * perShard.ramGiB);
           const needNet = target * perShardNets;
+          if (fixedSpecs && state.active.length === 0 && needNet > 0 && Number.isFinite(knownNetAvail) && knownNetAvail < needNet) {
+            return {
+              admitted: false,
+              fatalCapacityError: `Docker network capacity insufficient for fixed assignment of ${target} shards (needs ${needNet}, available ${knownNetAvail})`,
+            };
+          }
           if (state.active.length > 0) {
             const shortages = [];
             if (remCpu < needCpu) shortages.push(`CPU ${round2(remCpu)}/${needCpu}`);
@@ -450,7 +463,7 @@ export async function admitRun({
         }
 
         const blocked = new Set([...reservedPorts, ...externalOccupied]);
-        const picked = pickPortsSync({ count, runId, config, provider, allowReplan, blockedPorts: blocked, rangeProbe });
+        const picked = pickPortsSync({ count, shardSpecs: fixedSpecs, runId, config, provider, allowReplan, blockedPorts: blocked, rangeProbe });
         if (!picked.ok) {
           const reservedConflict = picked.conflicts.filter((c) => reservedPorts.has(c.port));
           if (reservedConflict.length && state.active.length > 0) {
@@ -478,6 +491,12 @@ export async function admitRun({
           networks: count * perShardNets,
           ports: picked.entries.map((e) => e.port),
         };
+        if (count !== picked.layout.length || allocation.shards !== count) {
+          return {
+            admitted: false,
+            fatalCapacityError: `scheduler invariant mismatch: count=${count}, layout=${picked.layout.length}, reserved=${allocation.shards}`,
+          };
+        }
         state.queue = state.queue.filter((q) => !(q.runId === runId && q.token === token));
         state.active.push({
           runId, token, pid: process.pid, processStart: startId, root,
@@ -487,6 +506,9 @@ export async function admitRun({
         return { admitted: true, count, picked, allocation };
       }, { probe });
 
+      if (attempt.fatalCapacityError) {
+        throw new Error(attempt.fatalCapacityError);
+      }
       if (attempt.fatalPortConflicts) {
         const sample = attempt.fatalPortConflicts.slice(0, 5).map((c) => `shard ${c.shard} ${c.name}:${c.port}`).join('; ');
         throw new PortConflictError(`active port conflict before setup: ${sample}`, attempt.fatalPortConflicts);
