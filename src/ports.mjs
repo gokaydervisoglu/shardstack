@@ -111,9 +111,9 @@ export function activeShardPorts(shard, config, provider) {
   return entries;
 }
 
-/** Computes the shard layout and active port entries for `count` shards under `ports`. */
-export function effectivePortPlan(count, runId, config, provider, ports = config.ports) {
-  const layout = layoutShards(count, runId, ports, provider, config.services);
+/** Computes the shard layout and active port entries for `countOrSpecs` under `ports`. */
+export function effectivePortPlan(countOrSpecs, runId, config, provider, ports = config.ports) {
+  const layout = layoutShards(countOrSpecs, runId, ports, provider, config.services);
   const entries = layout.flatMap((shard) => activeShardPorts(shard, config, provider));
   return { layout, entries, ports };
 }
@@ -242,6 +242,7 @@ function candidateBases(group, currentBase, ports, count, config, provider, ephe
  */
 export async function resolvePortPlan({
   count,
+  shardSpecs = null,
   runId,
   config,
   provider,
@@ -250,8 +251,12 @@ export async function resolvePortPlan({
   checkFree = checkPortFree,
   rangeProbe = {},
 }) {
+  const planTarget = Array.isArray(shardSpecs) && shardSpecs.length ? shardSpecs : count;
+  const maxSlot = Array.isArray(shardSpecs) && shardSpecs.length
+    ? Math.max(...shardSpecs.map((s) => s.slotIndex ?? s.index))
+    : count;
   let effectivePorts = { ...config.ports };
-  const initialPlan = effectivePortPlan(count, runId, config, provider, effectivePorts);
+  const initialPlan = effectivePortPlan(planTarget, runId, config, provider, effectivePorts);
   const initialOverlaps = detectRangeOverlaps(initialPlan.entries, rangeProbe);
   const initialProbe = await probeActivePorts(initialPlan.entries, { checkFree, reservedPorts });
 
@@ -286,19 +291,19 @@ export async function resolvePortPlan({
   for (const group of conflictingGroups) {
     const oldBase = group === 'app' ? effectivePorts.app : group === 'database' ? effectivePorts.database : effectivePorts.services;
     const candidates = candidateBases(
-      group, oldBase, effectivePorts, count, config, provider,
+      group, oldBase, effectivePorts, maxSlot, config, provider,
       initialOverlaps.ephemeralRange, initialOverlaps.reservedRanges,
     );
     let chosen = null;
     for (const base of candidates) {
       const nextPorts = applyBase(group, effectivePorts, base, provider);
-      const nextBounds = groupBounds(group, nextPorts, count, config, provider);
+      const nextBounds = groupBounds(group, nextPorts, maxSlot, config, provider);
       const collidesSiblingGroup = allGroups
         .filter((other) => other !== group)
-        .some((other) => rangesOverlap(nextBounds, groupBounds(other, nextPorts, count, config, provider)));
+        .some((other) => rangesOverlap(nextBounds, groupBounds(other, nextPorts, maxSlot, config, provider)));
       if (collidesSiblingGroup) continue;
 
-      const candidatePlan = effectivePortPlan(count, runId, config, provider, nextPorts);
+      const candidatePlan = effectivePortPlan(planTarget, runId, config, provider, nextPorts);
       const groupEntries = candidatePlan.entries.filter((e) => e.group === group);
       const { conflicts } = await probeActivePorts(groupEntries, { checkFree, reservedPorts });
       if (!conflicts.length) {
@@ -321,7 +326,7 @@ export async function resolvePortPlan({
     replanned.push({ group, from: oldBase, to: chosen.base });
   }
 
-  const finalPlan = effectivePortPlan(count, runId, config, provider, effectivePorts);
+  const finalPlan = effectivePortPlan(planTarget, runId, config, provider, effectivePorts);
   const finalProbe = await probeActivePorts(finalPlan.entries, { checkFree, reservedPorts });
   const finalOverlaps = detectRangeOverlaps(finalPlan.entries, rangeProbe);
   if (finalProbe.conflicts.length) {

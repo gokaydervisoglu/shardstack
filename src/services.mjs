@@ -29,7 +29,7 @@ export const SAFE_SIDECAR_CAPS = Object.freeze(new Set([
   'NET_BIND_SERVICE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'SETGID', 'SETUID', 'KILL', 'AUDIT_WRITE',
 ]));
 
-const dockerSync = (args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const dockerSync = (args, timeout = 15000) => execFileSync('docker', args, { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
 const tail = (text, n = 20) => String(text).trim().split('\n').slice(-n).join('\n');
 
 export const internalNetworkOf = (shard) => `${shard.projectId}_int`;

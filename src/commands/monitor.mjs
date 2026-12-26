@@ -61,7 +61,10 @@ export function render(frame, { detail = 'all', width = Infinity } = {}) {
       lines.push(' ' + pad(s.index, 3) + pad(s.state, 19) + pad(tests, 13) + pad(duration(shownElapsed) + '/' + estTag, 13)
         + pad(cpu, 7) + pad(ram == null ? '-' : Math.round(ram), 7) + pad(port(s.ports.app), 7) + port(s.ports.db));
       const ids = Object.entries(s.pids).map(([role, id]) => role + '=' + id).join(' ');
-      if (ids || c.state !== 'idle') lines.push(`    ${ids}  cleanup ${c.state}  processes ${c.remainingProcesses}`);
+      const workerTag = s.workerId ? `${s.workerId}${s.slotIndex && s.slotIndex !== s.index ? `:${s.slotIndex}` : ''}` : '';
+      if (workerTag || ids || c.state !== 'idle') {
+        lines.push(`    ${workerTag ? `[${workerTag}]  ` : ''}${ids}${ids ? '  ' : ''}cleanup ${c.state}${s.transport === 'ssh' ? '' : `  processes ${c.remainingProcesses}`}`);
+      }
       if (detail === 'ports' || detail === 'all') {
         lines.push('    ' + Object.entries(s.ports).map(([k, v]) => k + '=' + port(v) + (v.listener ? '@' + v.listener : '')).join(' '));
       }

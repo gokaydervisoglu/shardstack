@@ -37,7 +37,7 @@ const DIALECTS = Object.freeze({
 /** In-memory credentials per active shard project id (never written to disk or CLI argv). */
 const activeCredentials = new Map();
 
-const dockerSync = (args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const dockerSync = (args, timeout = 15000) => execFileSync('docker', args, { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
 const tail = (text, n = 20) => String(text).trim().split('\n').slice(-n).join('\n');
 export const containerOf = (shard) => `${shard.projectId}_db`;
 export const networkOf = (shard) => `${shard.projectId}_net`;

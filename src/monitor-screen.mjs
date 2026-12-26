@@ -187,12 +187,16 @@ export function screen(frame, { width = 80, height = 24, selected = 0, cursor, o
         line(row(id, state(s.state), meter(p, bar), elapsed + (wide ? muted(est) : ''), load, memory, app, db));
       }
       const notes = Object.entries(s.pids).map(([role, pid]) => muted(safe(role) + ' ' + safe(pid)));
+      if (s.workerId) notes.unshift(muted(safe(s.workerId) + (s.slotIndex && s.slotIndex !== s.index ? ':' + s.slotIndex : '')));
       if (p?.failed) notes.push(red(p.failed + ' failed'));
       if (p?.skipped) notes.push(amber(p.skipped + ' skipped'));
       if (p?.todo) notes.push(amber(p.todo + ' todo'));
       if (p?.flaky) notes.push(amber(p.flaky + ' flaky'));
       if (c.state !== 'idle') notes.push('cleanup ' + state(c.state));
-      if (Object.keys(s.pids).length) notes[0] = muted('PID ') + notes[0];
+      if (Object.keys(s.pids).length) {
+        const pidIdx = s.workerId ? 1 : 0;
+        notes[pidIdx] = muted('PID ') + notes[pidIdx];
+      }
       if (notes.length) wrap(rail, notes);
       if (detail === 'ports') wrap(rail, Object.entries(s.ports).map(([name, v]) =>
         safe(name) + ' ' + port(v) + (v.listener ? muted(' pid ' + safe(v.listener)) : '')));

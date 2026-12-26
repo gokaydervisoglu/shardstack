@@ -2,6 +2,20 @@
 
 All notable changes to `shardstack` are documented in this file.
 
+## [0.8.0] - 2026-12-26
+
+### Added
+- **Distributed ShardStack workers MVP — Phase 3A & 3B (#11):** Added opt-in `shardstack run --workers workers.json` with a transport-agnostic plan/execute/accept core and persistent OpenSSH stdio worker transport (`_worker`), keeping zero additional npm runtime dependencies (OpenSSH is an optional runtime prerequisite for SSH workers).
+  - Decouples global shard identity (`shard.index` `1..99`, `ss_<runId>_<index>`) from host-local slot/port layout (`slotIndex` `1..32`) across `layoutShards`, `planDistributedShards`, `ports.mjs`, `scheduler.mjs`, and `monitor-state.mjs`.
+  - Strict parity checks (`src/distributed/parity.mjs`) verifying Linux ↔ Linux, clean matching Git `HEAD`, dependency lockfiles, ShardStack/runner versions, provider, effective config hash, and unique Docker engine IDs before execution (rejecting `command` runner in distributed mode and requiring zero coordinator secret forwarding).
+  - Strict P0 distributed result acceptance boundary (`acceptDistributedResults` in `src/distributed/protocol.mjs`) rejecting swapped assignments, duplicate/missing/foreign shard results, omitted `nodeCases`, Playwright top-level `errors`, missing exit codes, source drift, and unconfirmed/incomplete cleanup (ALWAYS exit code `2`, overriding `strictCleanup: false`).
+  - Cluster-wide `failFastSetup` (`CANCEL_SETUP`), monotonic lease heartbeats with dead-man local teardown, partial timing retention into separate `timings-distributed.json` (never poisoning single-host `timings.json`), and clock-skew-safe phase metrics aggregation.
+  - Central monitor `schemaVersion: 2` (`src/monitor-state.mjs`, `src/monitor.mjs`, `src/commands/monitor.mjs`, `src/monitor-screen.mjs`) scoping port-conflict detection per worker and reading streamed remote metrics without probing remote PIDs, ports, or Docker containers locally.
+
+### Fixed
+- **Duplicate shard cleanup registration & `runnerDir` dotenv parity (#11):** Keyed active shard lifecycle records by `shard.index` in a single `Map` (eliminating duplicate `cleanupStacks` teardown and preserving `shard` object identity for Supabase `WeakMap` claims), and included `config.paths.runnerDir` in `runShard()` `dotEnvProblems()` scanning.
+- **Playwright file matcher anchoring, per-shard blob dirs & per-project support dependencies (#11):** Anchored `fileMatcher(file, rootDir)` against Playwright `config.rootDir` (preserving nested/sibling project `testDir` matching and preventing `login.spec.ts` from matching `admin/login.spec.ts`), added `supportProjectsByProject()`, isolated Playwright blob reporter output to per-shard `blob/` folders, and updated `mergeRunnerReports()` to gather all shard zips before merging.
+
 ## [0.7.0] - 2026-12-25
 
 ### Changed

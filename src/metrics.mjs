@@ -2,6 +2,7 @@
 // telemetry serialization (#27). Separates CLI wall time, parallel phase wall time (interval union),
 // summed shard work, and runner wall time, while strictly distinguishing missing/skipped stages
 // (`null`) from genuinely fast zero-millisecond stages (`0`).
+import { performance } from 'node:perf_hooks';
 
 export const SHARD_PHASES = Object.freeze([
   'queue_wait', 'db', 'services', 'migrate', 'seed', 'build', 'app_start', 'test', 'cleanup',
@@ -58,12 +59,14 @@ export function intervalUnionMs(intervals) {
 export function createPhaseTracker(allowedNames = SHARD_PHASES) {
   const allowed = new Set(allowedNames);
   const phases = {};
+  const monoStarts = new Map();
   const checkName = (name) => {
     if (!allowed.has(name)) throw new Error(`unknown metrics phase: ${name}`);
   };
   return {
     start(name, { startedAt = Date.now(), combined = false } = {}) {
       checkName(name);
+      monoStarts.set(name, performance.now());
       phases[name] = {
         startedAt,
         endedAt: null,
@@ -73,13 +76,21 @@ export function createPhaseTracker(allowedNames = SHARD_PHASES) {
       };
       return phases[name];
     },
-    end(name, { status = 'ok', endedAt = Date.now() } = {}) {
+    end(name, { status = 'ok', endedAt } = {}) {
       checkName(name);
       const cur = phases[name];
       if (!cur || !Number.isFinite(cur.startedAt)) return null;
       const safeStatus = PHASE_STATUS_SET.has(status) ? status : 'failed';
-      cur.endedAt = endedAt;
-      cur.durationMs = Math.max(0, Math.round(endedAt - cur.startedAt));
+      const monoStart = monoStarts.get(name);
+      monoStarts.delete(name);
+      const hasExplicitEnd = endedAt !== undefined;
+      const finalEndedAt = hasExplicitEnd ? endedAt : Date.now();
+      cur.endedAt = finalEndedAt;
+      cur.durationMs = hasExplicitEnd
+        ? Math.max(0, Math.round(finalEndedAt - cur.startedAt))
+        : (Number.isFinite(monoStart)
+          ? Math.max(0, Math.round(performance.now() - monoStart))
+          : Math.max(0, Math.round(finalEndedAt - cur.startedAt)));
       cur.status = safeStatus;
       return cur;
     },

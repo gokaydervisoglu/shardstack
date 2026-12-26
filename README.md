@@ -352,11 +352,36 @@ ShardStack enforces multiple independent safety layers to prevent accidental con
 
 | Command | Options / Description |
 | --- | --- |
-| `shardstack run` | `--shards <n>`, `--files a,b`, `--scheduler independent\|exclusive\|shared`, `--wait-timeout <sec>`, `--dry-run` (plan only), `--cwd <dir>` |
+| `shardstack run` | `--shards <n>`, `--files a,b`, `--workers <file>`, `--scheduler independent\|exclusive\|shared`, `--wait-timeout <sec>`, `--dry-run` (plan only), `--cwd <dir>` |
 | `shardstack monitor` | Observe runs for the current OS user. Output options `--once`, `--json`, `--jsonl` |
 | `shardstack doctor` | Checks Node.js, Docker, provider tools/files, safety, Playwright, machine capacity, and leftovers |
 | `shardstack clean` | `--networks` (also remove idle reusable slot networks owned by this user); removes leftover Docker stacks/containers, networks, volumes, build folders, and locks from interrupted runs across all providers |
 | `shardstack init` | `--provider supabase\|mariadb\|mysql`, `--yes`, `--dry-run`, `--force`, `--no-next-wrap` |
+
+### Distributed workers (MVP, `#11`)
+
+Run a single suite across multiple trusted Linux hosts (for example, 4 shards locally and 8 shards on a remote VM) over persistent OpenSSH stdio streams with zero additional npm dependencies and zero exposed ports:
+
+```json
+{
+  "workers": [
+    { "id": "local", "transport": "local", "maxShards": 4 },
+    { "id": "remote", "transport": "ssh", "host": "test-vm", "workspace": "/srv/project", "maxShards": 8 }
+  ]
+}
+```
+
+```sh
+npx shardstack run --workers workers.json
+```
+
+**MVP guarantees & boundaries:**
+- Global shard identity (`ss_<runId>_<index>`, `SHARDSTACK_SHARD_INDEX`) is decoupled from each host's local port/slot layout (`slotIndex: 1..K_w`), so distinct hosts can use the same local ports without conflict.
+- Pre-provisioned clean Git checkouts matching `HEAD`, dependency lockfiles, ShardStack version, runner version (`node-test` matches the exact Node.js version), provider, and effective config are verified before planning (`--dry-run` probes and prints the distributed plan without starting shards). Keep `workers.json` outside the checkout, add it to `.gitignore`, or commit a non-sensitive inventory so Git cleanliness stays valid.
+- Zero coordinator env/secret forwarding over SSH: SSH runs with `-F /dev/null`, disabled forwarding/multiplexing, and a strict `sshOptions` allowlist. Use a resolvable hostname/IP plus explicit `user`, `port`, and optional `identityFile` as needed; each worker uses its own operator-provisioned environment and local Docker daemon.
+- Strict per-shard acceptance validates exact assigned test keys, runner schema, termination status, terminal `RUN_DONE` integrity, source cleanliness on coordinator and every worker, and **mandatory confirmed cleanup** (unconfirmed or incomplete cleanup ALWAYS yields exit code `2`, even when `strictCleanup: false`).
+- Cluster-wide `failFastSetup` cancels queued/in-progress setup across all workers while healthy tests finish; monotonic lease heartbeats trigger local teardown if the coordinator disappears. Distributed timing updates write to `timings-distributed.json` without overwriting single-host `timings.json`.
+- Linux ↔ Linux with `playwright` or `node-test` (`command` runner is rejected in distributed mode). Distributed `status.json` uses `schemaVersion: 2` so central `shardstack monitor` shows worker attribution, remote state, progress, ports, elapsed time, and cleanup without probing remote PIDs/ports/Docker locally (remote host/Docker CPU & RAM fields remain `null` in MVP). Automatic source sync, dirty overlays, distributed HTML merging, cross-OS workers, public `plan`/`worker`/`merge` CLI commands, and automatic shard reassignment are deferred to Phase 3C.
 
 ### Live monitoring
 

@@ -17,6 +17,7 @@ export const ENV = Object.freeze({
   index: 'SHARDSTACK_SHARD_INDEX',
   total: 'SHARDSTACK_SHARD_TOTAL',
   mode: 'SHARDSTACK_MODE',
+  rootDir: 'SHARDSTACK_ROOT_DIR',
 });
 
 const required = (name) => {
@@ -27,8 +28,22 @@ const required = (name) => {
 
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** A pattern that matches exactly this spec file (path relative to the test root), on any OS. */
-export const fileMatcher = (file) => new RegExp(`(^|[\\\\/])${file.split('/').map(escape).join('[\\\\/]')}$`);
+/**
+ * A pattern that matches exactly this spec file (path relative to Playwright `config.rootDir`), on any OS.
+ * When `rootDir` is supplied, anchors to the exact normalized absolute path under `rootDir` so
+ * `login.spec.ts` can never match `admin/login.spec.ts`, while project-specific nested/sibling
+ * `testDir` values still match Playwright's `rootDir`-relative JSON reporter paths (#11).
+ */
+export const fileMatcher = (file, rootDir = null) => {
+  const normFile = String(file).replace(/\\/g, '/').replace(/^\.\//, '');
+  if (rootDir) {
+    const abs = path.resolve(rootDir, ...normFile.split('/'));
+    const parts = abs.replace(/[\\/]+$/, '').split(/[\\/]+/).map((p, idx) => (idx === 0 && !p ? '' : escape(p)));
+    return new RegExp(`^${parts.join('[\\\\/]')}$`);
+  }
+  const parts = normFile.split('/').map(escape).join('[\\\\/]');
+  return new RegExp(`(^|[\\\\/])${parts}$`);
+};
 
 /** Names of projects that other projects depend on or use as teardown. */
 export function supportProjects(projects = []) {
@@ -41,6 +56,41 @@ export function supportProjects(projects = []) {
 }
 
 /**
+ * Maps each project name to a sorted array of its transitive `dependencies` and `teardown` project
+ * names (omitting projects with zero dependencies).
+ */
+export function supportProjectsByProject(projects = []) {
+  const byName = new Map();
+  for (const p of projects) {
+    if (!p || typeof p !== 'object') continue;
+    byName.set(p.name ?? '', p);
+  }
+  const result = {};
+  for (const p of projects) {
+    if (!p || typeof p !== 'object') continue;
+    const name = p.name ?? '';
+    const deps = new Set();
+    const visit = (projName, seen) => {
+      if (seen.has(projName)) return;
+      seen.add(projName);
+      const proj = byName.get(projName);
+      if (!proj) return;
+      for (const dep of proj.dependencies ?? []) {
+        if (dep !== name) deps.add(dep);
+        visit(dep, seen);
+      }
+      if (proj.teardown) {
+        if (proj.teardown !== name) deps.add(proj.teardown);
+        visit(proj.teardown, seen);
+      }
+    };
+    visit(name, new Set());
+    if (deps.size) result[name] = [...deps].sort();
+  }
+  return result;
+}
+
+/**
  * @param {import('@playwright/test').PlaywrightTestConfig} base the repository's own config
  * @returns {import('@playwright/test').PlaywrightTestConfig}
  */
@@ -49,9 +99,11 @@ export function shardConfig(base) {
   // are support projects (Playwright's JSON report does not say which projects depend on which).
   if (process.env[ENV.mode] === 'list') {
     const support = [...supportProjects(base.projects)];
-    return { ...base, metadata: { ...(base.metadata ?? {}), shardstack: { mode: 'list', support } }, webServer: undefined };
+    const supportByProject = supportProjectsByProject(base.projects);
+    return { ...base, metadata: { ...(base.metadata ?? {}), shardstack: { mode: 'list', support, supportByProject } }, webServer: undefined };
   }
   const files = JSON.parse(required(ENV.files));
+  const rootDir = process.env[ENV.rootDir] || null;
   const support = supportProjects(base.projects);
   const index = required(ENV.index);
   const appUrl = required(ENV.appUrl);
@@ -67,7 +119,7 @@ export function shardConfig(base) {
       // Override project-level use.baseURL (including support projects) so no project bypasses the shard's app.
       const use = project.use ? { ...project.use, baseURL: appUrl } : undefined;
       if (support.has(name)) return use ? { ...project, use } : project;
-      return { ...project, ...(use ? { use } : {}), testMatch: (files[name] ?? []).map(fileMatcher) };
+      return { ...project, ...(use ? { use } : {}), testMatch: (files[name] ?? []).map((f) => fileMatcher(f, rootDir)) };
     }),
     webServer: undefined,
   };

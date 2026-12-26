@@ -625,7 +625,7 @@ export function createWorkdir(shard, { supabaseDir, workdir, appUrl, root = null
   return workdir;
 }
 
-const docker = (args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const docker = (args, timeout = 15000) => execFileSync('docker', args, { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
 const tail = (text, n = 15) => String(text).trim().split('\n').slice(-n).join('\n');
 
 /**

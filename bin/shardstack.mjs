@@ -18,6 +18,7 @@ Commands:
 Options for run:
   --shards <n>         number of shards (default: as many as the machine carries)
   --files <a,b>        only these spec files (name, file name or path)
+  --workers <file>     run across local/remote SSH workers defined in workers.json
   --scheduler <mode>   host coordination: independent, exclusive or shared
   --wait-timeout <sec> max seconds to wait for host scheduler admission
   --dry-run            list the suite and show the plan; start nothing
@@ -54,7 +55,7 @@ async function main() {
     options: {
       all: { type: 'boolean' }, run: { type: 'string' }, interval: { type: 'string' },
       once: { type: 'boolean' }, json: { type: 'boolean' }, jsonl: { type: 'boolean' }, 'no-docker': { type: 'boolean' },
-      shards: { type: 'string' }, files: { type: 'string' }, provider: { type: 'string' },
+      shards: { type: 'string' }, files: { type: 'string' }, workers: { type: 'string' }, provider: { type: 'string' },
       scheduler: { type: 'string' }, 'wait-timeout': { type: 'string' },
       'dry-run': { type: 'boolean' }, yes: { type: 'boolean', short: 'y' },
       force: { type: 'boolean' }, 'no-next-wrap': { type: 'boolean' }, networks: { type: 'boolean' }, cwd: { type: 'string' },
@@ -75,7 +76,10 @@ async function main() {
   switch (command) {
     case 'run': {
       const shards = values.shards === undefined ? undefined : Number(values.shards);
-      if (shards !== undefined && (!Number.isInteger(shards) || shards < 1 || shards > 32)) throw new ConfigError('--shards must be a whole number from 1 to 32');
+      const maxShardsAllowed = values.workers ? 99 : 32;
+      if (shards !== undefined && (!Number.isInteger(shards) || shards < 1 || shards > maxShardsAllowed)) {
+        throw new ConfigError(`--shards must be a whole number from 1 to ${maxShardsAllowed}`);
+      }
       const schedulerMode = values.scheduler;
       if (schedulerMode !== undefined && !['independent', 'exclusive', 'shared'].includes(schedulerMode)) {
         throw new ConfigError('--scheduler must be "independent", "exclusive" or "shared"');
@@ -85,9 +89,14 @@ async function main() {
         throw new ConfigError('--wait-timeout must be a whole number of seconds from 0 to 86400');
       }
       const files = values.files?.split(',').map((f) => f.trim()).filter(Boolean);
+      if (values.workers) {
+        const { runDistributedCommand } = await import('../src/distributed/coordinator.mjs');
+        return runDistributedCommand({ root, workersFile: values.workers, shards, files, dryRun: values['dry-run'], schedulerMode, waitTimeoutSec });
+      }
       const { runCommand } = await import('../src/commands/run.mjs');
       return runCommand({ root, shards, files, dryRun: values['dry-run'], schedulerMode, waitTimeoutSec });
     }
+    case '_worker': return (await import('../src/distributed/worker.mjs')).runWorkerSession({ root });
     case 'monitor': return (await import('../src/commands/monitor.mjs')).monitorCommand({ ...values, root: values.cwd ? root : undefined });
     case 'doctor': return (await import('../src/commands/doctor.mjs')).doctorCommand({ root });
     case 'clean': return (await import('../src/commands/clean.mjs')).cleanCommand({ root, networks: values.networks });

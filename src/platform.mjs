@@ -140,24 +140,71 @@ export function exited(child) {
   });
 }
 
+function isProcessGroupAlive(pid) {
+  if (isWindows || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== 'ESRCH';
+  }
+}
+
+const waitRef = (ms) => {
+  let timer;
+  const promise = new Promise((resolve) => { timer = setTimeout(resolve, ms); });
+  return { promise, cancel: () => clearTimeout(timer) };
+};
+
+const raceWithTimeout = async (promise, ms) => {
+  const w = waitRef(ms);
+  try { await Promise.race([promise, w.promise]); }
+  finally { w.cancel(); }
+};
+
 /**
- * Ends a tree started by startTree(): asks first (SIGTERM, or SIGINT when `gentle`), and forces it
- * after `graceMs`. On Windows taskkill /T ends the whole tree at once.
+ * Ends a tree started by startTree(): asks first (SIGTERM, or SIGINT when `gentle`), verifies the
+ * entire POSIX process group exits even if the shell leader dies early, and forces SIGKILL after
+ * `graceMs` when descendants survive. Keeps polling timers referenced so Node cannot exit early
+ * before verification completes. Returns `true` when verified gone, `false` if still alive.
  */
 export async function stopTree(child, { graceMs = 10000, gentle = false } = {}) {
-  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (!child?.pid) return true;
+  if (child.__ssTreeStopped) return true;
   const done = exited(child);
   if (isWindows) {
-    spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    await done;
-    return;
+    if (child.exitCode === null && child.signalCode === null) {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      await done;
+    }
+    child.__ssTreeStopped = true;
+    return true;
   }
   const signal = (name) => { try { process.kill(-child.pid, name); } catch { /* already gone */ } };
-  signal(gentle ? 'SIGINT' : 'SIGTERM');
-  const force = setTimeout(() => signal('SIGKILL'), graceMs);
-  force.unref?.();
-  await done;
-  clearTimeout(force);
+  if (child.exitCode === null && child.signalCode === null) {
+    signal(gentle ? 'SIGINT' : 'SIGTERM');
+  } else if (!isProcessGroupAlive(child.pid)) {
+    child.__ssTreeStopped = true;
+    return true;
+  } else {
+    signal(gentle ? 'SIGINT' : 'SIGTERM');
+  }
+  const deadline = Date.now() + Math.max(0, graceMs);
+  await raceWithTimeout(done, Math.max(0, graceMs));
+  while (isProcessGroupAlive(child.pid) && Date.now() < deadline) {
+    await waitRef(50).promise;
+  }
+  if (isProcessGroupAlive(child.pid)) {
+    signal('SIGKILL');
+    const killDeadline = Date.now() + 2000;
+    await raceWithTimeout(done, 2000);
+    while (isProcessGroupAlive(child.pid) && Date.now() < killDeadline) {
+      await waitRef(50).promise;
+    }
+  }
+  const gone = !isProcessGroupAlive(child.pid);
+  if (gone) child.__ssTreeStopped = true;
+  return gone;
 }
 
 /** Links `target` at `link`; where symlinks need extra rights (Windows), copies instead. */
