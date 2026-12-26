@@ -6,6 +6,8 @@ import path from 'node:path';
 import { resolveConfig } from '../src/config.mjs';
 import { checkEnv, checkFiles } from '../src/checks.mjs';
 import { evaluate } from '../src/report.mjs';
+import { suiteChecks } from '../src/commands/doctor.mjs';
+import { getProvider } from '../src/providers/index.mjs';
 import { discoverFiles, globToRegExp, listSuite, runShardTests } from '../src/runners/index.mjs';
 
 test('runner defaults to playwright and preserves backwards compatibility (#5)', () => {
@@ -86,6 +88,8 @@ test('discoverFiles and listSuite find matching files deterministically without 
       'node-test|a.test.mjs|a.test.mjs',
       'node-test|nested/b.test.mjs|nested/b.test.mjs',
     ]);
+    assert.equal(listed.rootDir, path.join(tmp, 'test'));
+    assert.equal(listed.testDirs['node-test'], path.join(tmp, 'test'));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -262,4 +266,24 @@ test('node failure retains its sibling skip and reported cause (#12)', async t =
   const approved = await nodeCases(t, { 'a.mjs': "import test from 'node:test';test('skip',{skip:true},()=>{})" });
   assert.equal(approved.verdict({ 'node-test|a.mjs|case:skip': 'approved' }).exitCode, 0);
   assert.equal(approved.verdict().exitCode, 2);
+});
+
+test('doctor suiteChecks resolves test paths via rootDir and scans for hardcoded local addresses', async (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'ss-doctor-suite-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  mkdirSync(path.join(tmp, 'test'), { recursive: true });
+  writeFileSync(path.join(tmp, 'test', 'clean.test.mjs'), "import test from 'node:test'; test('ok', () => {});\n");
+  writeFileSync(path.join(tmp, 'test', 'local.test.mjs'), "const url = 'http://127.0.0.1:3000/api'; export { url };\n");
+
+  const cfg = resolveConfig(tmp, {
+    app: { dir: '.', framework: 'custom', build: null, start: null },
+    database: { provider: 'mariadb' },
+    runner: { type: 'node-test', dir: 'test' },
+  });
+  const checks = await suiteChecks(cfg, getProvider('mariadb'), process.env);
+  const suite = checks.find((c) => c.name === 'Suite');
+  const specAddresses = checks.find((c) => c.name === 'Spec addresses');
+  assert.equal(suite?.level, 'pass');
+  assert.equal(specAddresses?.level, 'warn');
+  assert.match(specAddresses?.detail ?? '', /127\.0\.0\.1:3000/);
 });

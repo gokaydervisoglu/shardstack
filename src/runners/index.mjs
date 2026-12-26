@@ -156,6 +156,7 @@ export async function listSuite(config, { pwSearchDirs, env }) {
       })),
       support: [],
       rootDir: testDir,
+      testDirs: { 'node-test': testDir },
     };
   }
   // runner.type === 'command'
@@ -176,6 +177,7 @@ export async function listSuite(config, { pwSearchDirs, env }) {
       })),
       support: [],
       rootDir: testDir,
+      testDirs: { command: testDir },
     };
   }
   return {
@@ -192,6 +194,7 @@ export async function listSuite(config, { pwSearchDirs, env }) {
     }],
     support: [],
     rootDir: null,
+    testDirs: {},
   };
 }
 

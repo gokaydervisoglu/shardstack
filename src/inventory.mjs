@@ -6,7 +6,7 @@ import { testsOf } from './report.mjs';
 
 /**
  * @param {{ appDir: string, shardConfig: string, env: NodeJS.ProcessEnv, searchDirs?: string[] }} options
- * @returns {Promise<{ tests: ReturnType<typeof testsOf>, support: string[], supportByProject: Record<string, string[]> | null, rootDir: string | null }>}
+ * @returns {Promise<{ tests: ReturnType<typeof testsOf>, support: string[], supportByProject: Record<string, string[]> | null, rootDir: string | null, testDirs: Record<string, string> }>}
  */
 export async function listTests({ appDir, shardConfig, env, searchDirs = [] }) {
   const cli = playwrightCli(appDir, [path.dirname(shardConfig), ...searchDirs]);
@@ -23,5 +23,6 @@ export async function listTests({ appDir, shardConfig, env, searchDirs = [] }) {
   const meta = report.config?.metadata?.shardstack;
   if (meta?.mode !== 'list') throw new Error(`${path.basename(shardConfig)} does not export shardConfig(base) from "shardstack/playwright"`);
   const rootDir = report.config?.rootDir ?? null;
-  return { tests: testsOf(report), support: meta.support ?? [], supportByProject: meta.supportByProject ?? null, rootDir };
+  const testDirs = Object.fromEntries((report.config?.projects ?? []).map((p) => [p.name, p.testDir]));
+  return { tests: testsOf(report), support: meta.support ?? [], supportByProject: meta.supportByProject ?? null, rootDir, testDirs };
 }

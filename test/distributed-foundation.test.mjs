@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -694,10 +694,24 @@ test('captureGitState flags tracked test-results/next-env.d.ts changes & compute
   execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
   execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
 
-  // Untracked file under configured outDir in nested workspace -> clean!
+  // Symlinked checkout root (mirrors macOS /var -> /private/var tmpdir symlinks) must match gitRoot.
+  const symParent = mkdtempSync(path.join(os.tmpdir(), 'ss-git-sym-'));
+  t.after(() => rmSync(symParent, { recursive: true, force: true }));
+  const symRepo = path.join(symParent, 'repo-link');
+  symlinkSync(repo, symRepo);
+  const symRootState = captureGitState(symRepo);
+  assert.equal(symRootState.clean, true);
+  assert.equal(symRootState.workspaceRel, '.');
+
+  // Untracked file under configured outDir in nested workspace -> clean (both real and symlinked paths)!
   mkdirSync(path.join(repo, 'nested', '.custom-out'), { recursive: true });
   writeFileSync(path.join(repo, 'nested', '.custom-out', 'x.json'), '{}');
-  assert.equal(captureGitState(path.join(repo, 'nested'), { outDir: '.custom-out' }).clean, true);
+  const realNestedState = captureGitState(path.join(repo, 'nested'), { outDir: '.custom-out' });
+  assert.equal(realNestedState.clean, true);
+  assert.equal(realNestedState.workspaceRel, 'nested');
+  const symNestedState = captureGitState(path.join(symRepo, 'nested'), { outDir: '.custom-out' });
+  assert.equal(symNestedState.clean, true);
+  assert.equal(symNestedState.workspaceRel, 'nested');
 
   // Tracked modification inside test-results/ or next-env.d.ts -> DIRTY!
   writeFileSync(path.join(repo, 'nested', 'test-results', 'keep.txt'), 'v2');

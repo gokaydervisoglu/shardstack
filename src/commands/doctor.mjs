@@ -44,10 +44,10 @@ export async function doctorCommand({ root }) {
 }
 
 /** Lists the suite and looks for local addresses written into the specs. */
-async function suiteChecks(config, provider, env) {
+export async function suiteChecks(config, provider, env) {
   try {
     const pwDir = path.dirname(config.paths.playwrightConfig);
-    const { tests, support, testDirs } = await listSuite(config, {
+    const { tests, support, rootDir, testDirs = {} } = await listSuite(config, {
       pwSearchDirs: [pwDir, config.paths.app, config.root],
       env: { ...env, ...fillEnv(config.env, dryPlaceholders(config, provider)) },
     });
@@ -56,7 +56,7 @@ async function suiteChecks(config, provider, env) {
       return [{ name: 'Suite', level: 'fail', detail: 'no test files found', fix: 'check runner.dir / runner.pattern or playwright.config testDir' }];
     }
     const defaultDir = config.paths.runnerDir ?? pwDir;
-    const where = new Map(tests.map((t) => [t.file, path.join(testDirs[t.project] ?? defaultDir, t.file)]));
+    const where = new Map(tests.map((t) => [t.file, path.resolve(rootDir ?? testDirs[t.project] ?? defaultDir, ...t.file.split('/'))]));
     const out = [{ name: 'Suite', level: 'pass', detail: config.runner.type === 'node-test' ? `${files.length} files` : `${tests.length} tests in ${files.length} files${support.length ? `, support projects: ${support.join(', ')}` : ''}` }];
     const sources = {};
     for (const file of files) {

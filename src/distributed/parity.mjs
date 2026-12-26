@@ -3,7 +3,7 @@
 // ShardStack version, runner version, provider, and path-independent execution config.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resolvePlaywrightPackage } from '../playwright.mjs';
@@ -58,6 +58,10 @@ function relFromBase(base, target) {
   return rel || '.';
 }
 
+function canonicalDir(p) {
+  try { return realpathSync(p); } catch { return path.resolve(p); }
+}
+
 /**
  * Captures the repository's Git HEAD and cleanliness (respecting configured `outDir` relative to
  * the Git worktree root). Only UNTRACKED entries (`??`) under the workspace's `outDir`,
@@ -72,10 +76,11 @@ export function captureGitState(root, { outDir = '.shardstack' } = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  let gitRoot = path.resolve(root);
+  const rootReal = canonicalDir(root);
+  let gitRoot = rootReal;
   try {
     const top = git(['rev-parse', '--show-toplevel']).trim();
-    if (top) gitRoot = path.resolve(top);
+    if (top) gitRoot = canonicalDir(top);
   } catch (error) {
     return { isGit: false, head: null, clean: false, dirtyFiles: [], hash: null, error: `git root unavailable: ${error.message.split('\n')[0]}` };
   }
@@ -83,7 +88,7 @@ export function captureGitState(root, { outDir = '.shardstack' } = {}) {
   const excludedUntrackedDirs = [];
   for (const candidate of [outDir, '.shardstack', '.shardstack-build']) {
     try {
-      const abs = path.resolve(root, candidate);
+      const abs = path.resolve(rootReal, candidate);
       const rel = path.relative(gitRoot, abs);
       if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
         excludedUntrackedDirs.push(normalizeRelPosix(rel));
@@ -124,7 +129,7 @@ export function captureGitState(root, { outDir = '.shardstack' } = {}) {
       hash.update('<gone>');
     }
   }
-  const workspaceRel = normalizeRelPosix(path.relative(gitRoot, path.resolve(root))) || '.';
+  const workspaceRel = normalizeRelPosix(path.relative(gitRoot, rootReal)) || '.';
   return {
     isGit: true,
     head,
